@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
+from datetime import datetime, timezone
 import errno
 import html
 import ipaddress
@@ -38,7 +39,6 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -263,7 +263,7 @@ def scan_ip(target_ip):
 
     ports = list(COMMON_PORTS.items())
     results = {}
-    with ThreadPoolExecutor(max_workers=min(32, len(ports))) as pool:
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(ports)))) as pool:
         futures = {
             pool.submit(scan_port, target_ip, port): (port, service)
             for port, service in ports
@@ -303,7 +303,7 @@ def scan_ip(target_ip):
         "ports_checked": len(COMMON_PORTS),
         "open_ports": open_ports,
         "undetermined_ports": uncertain_ports,
-        "note": "A port not listed as open is not confirmed vulnerable or secure."
+        "note": "A port not listed as open is not confirmed vulnerable or secure.",
     }
 
     safe_ip = target_ip.replace(".", "_")
@@ -613,22 +613,25 @@ def audit_inventory():
         vulnerabilities = db.execute("SELECT * FROM vulnerabilities").fetchall()
         db.execute("DELETE FROM findings")
 
+        vuln_index = {}
+        for vuln in vulnerabilities:
+            key = (vuln["product"].casefold(), vuln["affected_version"].casefold())
+            vuln_index.setdefault(key, []).append(vuln)
+
         count = 0
         for item in inventory:
-            for vuln in vulnerabilities:
-                if (item["product"].casefold() == vuln["product"].casefold()
-                        and item["version"].casefold()
-                        == vuln["affected_version"].casefold()):
-                    db.execute(
-                        """INSERT INTO findings
-                           (device_ip, cve, product, installed_version,
-                            severity, summary, checked_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        (item["device_ip"], vuln["cve"], item["product"],
-                         item["version"], vuln["severity"], vuln["summary"],
-                         datetime.now(timezone.utc).isoformat())
-                    )
-                    count += 1
+            key = (item["product"].casefold(), item["version"].casefold())
+            for vuln in vuln_index.get(key, ()):
+                db.execute(
+                    """INSERT INTO findings
+                       (device_ip, cve, product, installed_version,
+                        severity, summary, checked_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (item["device_ip"], vuln["cve"], item["product"],
+                     item["version"], vuln["severity"], vuln["summary"],
+                     datetime.now(timezone.utc).isoformat())
+                )
+                count += 1
 
     log(f"[GAT-VULNDB] Exact-match review complete: {count} potential finding(s).")
     print(
@@ -777,6 +780,46 @@ def main_menu():
         except (KeyboardInterrupt, EOFError):
             print("\nGAT shutting down. Stay on the defensive side.")
             break
+
+
+def main():
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} {VERSION}")
+    parser.add_argument(
+        "--ip",
+        type=validate_ipv4,
+        help="Scan one IPv4 address, then update the passive network map."
+    )
+    args = parser.parse_args()
+
+    setup()
+    try:
+        if args.ip:
+            target = args.ip
+            print("Use this only for a system you own or are authorized to assess.")
+            approval = input(
+                f"Confirm authorization for {target} (y/N): "
+            ).strip().lower()
+            if approval == "y":
+                scan_ip(target)
+                discover_neighbors()
+                try:
+                    map_file = generate_map()
+                    print(f"Network map: {map_file}")
+                except OSError as exc:
+                    log_error("Generating network map", exc)
+                    print(f"[ERROR] Could not write map: {exc}")
+            else:
+                print("Cancelled.")
+            return
+
+        main_menu()
+    except KeyboardInterrupt:
+        print("\nGAT shutting down. Stay on the defensive side.")
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
 
 
 def main():
