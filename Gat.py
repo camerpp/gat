@@ -4,15 +4,18 @@ GREY AREA TEAM (GAT) 1.0
 Single-file defensive network inventory and auditing toolkit.
 
 Features:
-- GAT-NMAP: single IPv4 target, common TCP port checks, JSON reports
-- GAT-NETMAP: passive neighbor-table discovery and HTML network map
-- GAT-VULN: local manually maintained vulnerability records
+- GAT-PORTCHECK: single IPv4 target, common TCP port checks, JSON reports
+- GAT-LANMAP: passive neighbor-table discovery and HTML network map
+- GAT-VULNDB: local manually maintained vulnerability records
 - Inventory correlation: exact product/version matches only
 - Dashboard, scan history, rotating logs
 
-Only scan systems and networks you own or are explicitly authorized to assess.
-Unauthorized scanning may violate laws or organizational policies.
-This project requires Python 3.13+ and uses only the Python standard library.
+Use only on systems and networks you own or are explicitly authorized to assess.
+Standard library only. Python 3.13 compatible.
+
+GAT is an independent project. It is not affiliated with, endorsed by, or
+sponsored by the Nmap Project or any other network-scanning vendor. GAT does
+not include, link to, or wrap any third-party scanning software.
 """
 
 from __future__ import annotations
@@ -168,6 +171,11 @@ def init_database():
             );
         """)
 
+        # One-time migration: rename legacy source label from 1.0 pre-rebrand.
+        db.execute(
+            "UPDATE devices SET source='GAT-PORTCHECK' WHERE source='GAT-NMAP'"
+        )
+
 
 def validate_ipv4(value):
     try:
@@ -208,7 +216,7 @@ def safe_reverse_dns(ip_text, timeout=0.6):
 
 def scan_ip(target_ip):
     target_ip = validate_ipv4(target_ip)
-    print(f"\n[GAT-NMAP] Scanning {target_ip}")
+    print(f"\n[GAT-PORTCHECK] Scanning {target_ip}")
     print("Only common TCP ports are checked. This is not a full port scan.\n")
 
     started = time.time()
@@ -256,11 +264,11 @@ def scan_ip(target_ip):
             )
             db.execute(
                 """INSERT INTO devices (ip, mac, hostname, last_seen, source)
-                   VALUES (?, NULL, ?, ?, 'GAT-NMAP')
+                   VALUES (?, NULL, ?, ?, 'GAT-PORTCHECK')
                    ON CONFLICT(ip) DO UPDATE SET
                      hostname=COALESCE(excluded.hostname, devices.hostname),
                      last_seen=excluded.last_seen,
-                     source='GAT-NMAP'""",
+                     source='GAT-PORTCHECK'""",
                 (target_ip, hostname, timestamp)
             )
         log(f"[REPORT] Saved: {report_path}")
@@ -287,7 +295,7 @@ def discover_neighbors():
             raise RuntimeError(completed.stderr.strip() or "Neighbor command returned no data.")
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         log_error("Passive neighbor discovery", exc)
-        print(f"[GAT-NETMAP] Could not read neighbor table: {exc}")
+        print(f"[GAT-LANMAP] Could not read neighbor table: {exc}")
         return []
 
     found = {}
@@ -329,7 +337,7 @@ def discover_neighbors():
                 (device["ip"], device["mac"], device["hostname"], now)
             )
 
-    log(f"[GAT-NETMAP] Found {len(found)} cached IPv4 neighbor(s).")
+    log(f"[GAT-LANMAP] Found {len(found)} cached IPv4 neighbor(s).")
     return list(found.values())
 
 
@@ -377,7 +385,7 @@ Cards show recorded devices; connections between them are not inferred. This is 
 </html>"""
 
     MAP_PATH.write_text(page, encoding="utf-8")
-    log(f"[GAT-NETMAP] Map saved: {MAP_PATH}")
+    log(f"[GAT-LANMAP] Map saved: {MAP_PATH}")
     return MAP_PATH
 
 
@@ -397,14 +405,14 @@ def run_ip_scan_workflow():
         return
 
     scan_ip(target)
-    print("\n[GAT-NETMAP] Updating passive network inventory...")
+    print("\n[GAT-LANMAP] Updating passive network inventory...")
     discover_neighbors()
     map_file = generate_map()
     print(f"\nBoth tools have finished. Open this map in your browser:\n{map_file}")
 
 
 def add_vulnerability():
-    print("\n[GAT-VULN] Add a local vulnerability record")
+    print("\n[GAT-VULNDB] Add a local vulnerability record")
     cve = input("CVE/reference ID (e.g. CVE-2025-12345): ").strip()
     product = input("Exact product name: ").strip()
     version = input("Affected version (exact version only): ").strip()
@@ -427,7 +435,7 @@ def add_vulnerability():
             (cve, product, version, severity, summary, reference,
              datetime.now(timezone.utc).isoformat())
         )
-    log(f"[GAT-VULN] Added local record {cve}.")
+    log(f"[GAT-VULNDB] Added local record {cve}.")
 
 
 def add_inventory():
@@ -473,7 +481,7 @@ def audit_inventory():
                     )
                     count += 1
 
-    log(f"[GAT-VULN] Exact-match review complete: {count} potential finding(s).")
+    log(f"[GAT-VULNDB] Exact-match review complete: {count} potential finding(s).")
     print("Important: matches are leads for manual verification, not proof that a device is exploitable.")
 
 
@@ -535,7 +543,7 @@ def show_vulnerabilities():
             "SELECT cve, product, affected_version, severity, summary "
             "FROM vulnerabilities ORDER BY id DESC"
         ).fetchall()
-    print("\n[GAT-VULN] Local vulnerability records")
+    print("\n[GAT-VULNDB] Local vulnerability records")
     if not rows:
         print("No local records yet. Add records from a trusted source.")
         return
