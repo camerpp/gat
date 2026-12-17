@@ -10,8 +10,9 @@ Features:
 - Inventory correlation: exact product/version matches only
 - Dashboard, scan history, rotating logs
 
-Use only on systems and networks you own or are explicitly authorized to assess.
-Standard library only. Python 3.13 compatible.
+Only scan systems and networks you own or are explicitly authorized to assess.
+Unauthorized scanning may violate laws or organizational policies.
+This project requires Python 3.13+ and uses only the Python standard library.
 """
 
 from __future__ import annotations
