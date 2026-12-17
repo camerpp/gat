@@ -26,7 +26,7 @@ is implemented with the Python standard library.
 ## Usage
 python gat.py --ip 127.0.0.1
 # or interactive menu
-python gat.py
+python Gat.py
 
 ## Runtime Files (Ignored by Git)
 - data/gat_security.db
