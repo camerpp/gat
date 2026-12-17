@@ -24,15 +24,7 @@ not include, link to, or wrap any third-party scanning software; all functionali
 is implemented with the Python standard library.
 
 ## Usage
+```bash
 python gat.py --ip 127.0.0.1
 # or interactive menu
-python Gat.py
-
-## Runtime Files (Ignored by Git)
-- data/gat_security.db
-- logs/scan.log, logs/error.log
-- results/reports/*.json
-- results/network_map.html
-
-## License
-MIT
+python gat.py
