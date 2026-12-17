@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GREY AREA TEAM (GAT) 1.1
+GREY AREA TEAM (GAT) 1.2
 Single-file defensive network inventory and auditing toolkit.
 
 Features:
