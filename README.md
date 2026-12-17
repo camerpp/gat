@@ -25,6 +25,6 @@ is implemented with the Python standard library.
 
 ## Usage
 ```bash
-python gat.py --ip 127.0.0.1
+python Gat.py --ip 127.0.0.1
 # or interactive menu
-python gat.py
+python Gat.py
