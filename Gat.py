@@ -220,7 +220,7 @@ def scan_port(host, port, timeout=0.8):
     sock.settimeout(timeout)
     try:
         err = sock.connect_ex((host, port))
-    except (TimeoutError, socket.timeout):
+    except TimeoutError:
         # A timeout is a normal result for a filtered port, not an error.
         return None
     except OSError as exc:
@@ -265,11 +265,11 @@ def scan_ip(target_ip):
     results = {}
     with ThreadPoolExecutor(max_workers=min(16, max(1, len(ports)))) as pool:
         futures = {
-            pool.submit(scan_port, target_ip, port): (port, service)
-            for port, service in ports
+            pool.submit(scan_port, target_ip, port): port
+            for port, _service in ports
         }
         for fut in as_completed(futures):
-            port, service = futures[fut]
+            port = futures[fut]
             try:
                 results[port] = fut.result()
             except Exception as exc:
@@ -316,6 +316,14 @@ def scan_ip(target_ip):
             json.dumps(report, indent=4, ensure_ascii=False),
             encoding="utf-8",
         )
+        log(f"[REPORT] Saved: {report_path}")
+    except OSError as exc:
+        log_error("Saving scan report", exc)
+        report_path = None
+
+    # Record the scan in the database even if the report file could not be
+    # written, and don't let a database error abort the workflow.
+    try:
         with closing(connect_db()) as db, db:
             db.execute(
                 """INSERT INTO scans
@@ -323,7 +331,8 @@ def scan_ip(target_ip):
                     open_ports_json, report_path)
                    VALUES (?, ?, ?, ?, ?)""",
                 (target_ip, started_dt.isoformat(), duration,
-                 json.dumps(open_ports), str(report_path))
+                 json.dumps(open_ports),
+                 str(report_path) if report_path else None)
             )
             db.execute(
                 """INSERT INTO devices (ip, mac, hostname, last_seen, source)
@@ -334,10 +343,8 @@ def scan_ip(target_ip):
                      source='GAT-PORTCHECK'""",
                 (target_ip, hostname, completed_dt.isoformat())
             )
-        log(f"[REPORT] Saved: {report_path}")
-    except OSError as exc:
-        log_error("Saving scan report", exc)
-        report_path = None
+    except sqlite3.Error as exc:
+        log_error("Recording scan in database", exc)
 
     print(f"\nScan complete in {duration} seconds.")
     print(f"Open ports: {len(open_ports)}")
@@ -410,8 +417,9 @@ def discover_neighbors():
             mac_match.group(0).replace("-", ":").lower()
             if mac_match else None
         )
-        # No MAC or all-zero MAC means unresolved/incomplete entry; skip it.
-        if not mac or mac == "00:00:00:00:00:00":
+        # No MAC, all-zero MAC (unresolved) or all-ff MAC (broadcast,
+        # e.g. 192.168.1.255 in Windows arp -a) means: skip.
+        if not mac or mac in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
             continue
 
         hostname = safe_reverse_dns(ip_text)
@@ -422,22 +430,25 @@ def discover_neighbors():
         }
 
     now = datetime.now(timezone.utc).isoformat()
-    with closing(connect_db()) as db, db:
-        for device in found.values():
-            db.execute(
-                """INSERT INTO devices (ip, mac, hostname, last_seen, source)
-                   VALUES (?, ?, ?, ?, 'OS neighbor cache')
-                   ON CONFLICT(ip) DO UPDATE SET
-                     mac=COALESCE(excluded.mac, devices.mac),
-                     hostname=COALESCE(excluded.hostname, devices.hostname),
-                     last_seen=excluded.last_seen,
-                     source=CASE
-                       WHEN devices.source = 'GAT-PORTCHECK'
-                         THEN 'GAT-PORTCHECK'
-                       ELSE 'OS neighbor cache'
-                     END""",
-                (device["ip"], device["mac"], device["hostname"], now)
-            )
+    try:
+        with closing(connect_db()) as db, db:
+            for device in found.values():
+                db.execute(
+                    """INSERT INTO devices (ip, mac, hostname, last_seen, source)
+                       VALUES (?, ?, ?, ?, 'OS neighbor cache')
+                       ON CONFLICT(ip) DO UPDATE SET
+                         mac=COALESCE(excluded.mac, devices.mac),
+                         hostname=COALESCE(excluded.hostname, devices.hostname),
+                         last_seen=excluded.last_seen,
+                         source=CASE
+                           WHEN devices.source = 'GAT-PORTCHECK'
+                             THEN 'GAT-PORTCHECK'
+                           ELSE 'OS neighbor cache'
+                         END""",
+                    (device["ip"], device["mac"], device["hostname"], now)
+                )
+    except sqlite3.Error as exc:
+        log_error("Saving neighbor devices", exc)
 
     log(f"[GAT-LANMAP] Found {len(found)} cached IPv4 neighbor(s).")
     return list(found.values())
@@ -451,9 +462,9 @@ def generate_map():
 
     def _sort_key(row):
         try:
-            return (0, ipaddress.IPv4Address(row["ip"]))
+            return (0, int(ipaddress.IPv4Address(row["ip"])), "")
         except ValueError:
-            return (1, row["ip"])
+            return (1, 0, row["ip"])
 
     devices = sorted(rows, key=_sort_key)
     generated_at = datetime.now(timezone.utc).isoformat()
@@ -618,6 +629,7 @@ def audit_inventory():
             key = (vuln["product"].casefold(), vuln["affected_version"].casefold())
             vuln_index.setdefault(key, []).append(vuln)
 
+        checked_at = datetime.now(timezone.utc).isoformat()
         count = 0
         for item in inventory:
             key = (item["product"].casefold(), item["version"].casefold())
@@ -629,7 +641,7 @@ def audit_inventory():
                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     (item["device_ip"], vuln["cve"], item["product"],
                      item["version"], vuln["severity"], vuln["summary"],
-                     datetime.now(timezone.utc).isoformat())
+                     checked_at)
                 )
                 count += 1
 
@@ -771,6 +783,9 @@ def main_menu():
                 print("Choose a number from 1 to 9.")
         except KeyboardInterrupt:
             print("\nOperation cancelled.")
+        except EOFError:
+            print("\nInput closed. GAT shutting down.")
+            break
         except Exception as exc:
             log_error("Unexpected menu error", exc)
             print(f"[ERROR] {exc}")
@@ -796,51 +811,12 @@ def main():
         if args.ip:
             target = args.ip
             print("Use this only for a system you own or are authorized to assess.")
-            approval = input(
-                f"Confirm authorization for {target} (y/N): "
-            ).strip().lower()
-            if approval == "y":
-                scan_ip(target)
-                discover_neighbors()
-                try:
-                    map_file = generate_map()
-                    print(f"Network map: {map_file}")
-                except OSError as exc:
-                    log_error("Generating network map", exc)
-                    print(f"[ERROR] Could not write map: {exc}")
-            else:
-                print("Cancelled.")
-            return
-
-        main_menu()
-    except KeyboardInterrupt:
-        print("\nGAT shutting down. Stay on the defensive side.")
-        sys.exit(130)
-
-
-if __name__ == "__main__":
-    main()
-
-
-def main():
-    parser = argparse.ArgumentParser(description=f"{APP_NAME} {VERSION}")
-    parser.add_argument(
-        "--ip",
-        help="Scan one IPv4 address, then update the passive network map."
-    )
-    args = parser.parse_args()
-
-    setup()
-    try:
-        if args.ip:
             try:
-                target = validate_ipv4(args.ip)
-            except argparse.ArgumentTypeError as exc:
-                parser.error(str(exc))
-            print("Use this only for a system you own or are authorized to assess.")
-            approval = input(
-                f"Confirm authorization for {target} (y/N): "
-            ).strip().lower()
+                approval = input(
+                    f"Confirm authorization for {target} (y/N): "
+                ).strip().lower()
+            except EOFError:
+                approval = ""
             if approval == "y":
                 scan_ip(target)
                 discover_neighbors()
