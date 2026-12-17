@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GREY AREA TEAM (GAT) 1.0
+GREY AREA TEAM (GAT) 1.1
 Single-file defensive network inventory and auditing toolkit.
 
 Features:
@@ -21,8 +21,9 @@ not include, link to, or wrap any third-party scanning software.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
+import errno
 import html
 import ipaddress
 import json
@@ -35,14 +36,16 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 APP_NAME = "GREY AREA TEAM"
-VERSION = "1.0"
+VERSION = "1.1"
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -171,10 +174,34 @@ def init_database():
             );
         """)
 
-        # One-time migration: rename legacy source label from 1.0 pre-rebrand.
+        # One-time migration: rename legacy source label from pre-rebrand 1.0.
         db.execute(
             "UPDATE devices SET source='GAT-PORTCHECK' WHERE source='GAT-NMAP'"
         )
+
+        # Deduplicate existing rows before adding unique indexes so 1.0 databases
+        # upgrade cleanly. No-op on a fresh database.
+        db.execute(
+            "DELETE FROM inventory WHERE id NOT IN ("
+            "  SELECT MIN(id) FROM inventory"
+            "  GROUP BY device_ip, lower(product), lower(version)"
+            ")"
+        )
+        db.execute(
+            "DELETE FROM vulnerabilities WHERE id NOT IN ("
+            "  SELECT MIN(id) FROM vulnerabilities"
+            "  GROUP BY lower(cve), lower(product), lower(affected_version)"
+            ")"
+        )
+
+        db.executescript("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_unique
+            ON inventory(device_ip, product COLLATE NOCASE, version COLLATE NOCASE);
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_vuln_unique
+            ON vulnerabilities(cve COLLATE NOCASE, product COLLATE NOCASE,
+                               affected_version COLLATE NOCASE);
+        """)
 
 
 def validate_ipv4(value):
@@ -188,30 +215,41 @@ def validate_ipv4(value):
 
 
 def scan_port(host, port, timeout=0.8):
-    """Return True if open, False if closed/refused, None if not determined."""
+    """Return True (open), False (closed/refused), or None (filtered/undetermined)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
-        return sock.connect_ex((host, port)) == 0
+        err = sock.connect_ex((host, port))
+    except (TimeoutError, socket.timeout):
+        # A timeout is a normal result for a filtered port, not an error.
+        return None
     except OSError as exc:
         log_error(f"Port check {host}:{port}", exc)
         return None
     finally:
         sock.close()
 
+    if err == 0:
+        return True
+    if err in (errno.ECONNREFUSED, errno.ECONNRESET):
+        return False
+    return None
+
 
 def safe_reverse_dns(ip_text, timeout=0.6):
+    """Reverse DNS with a hard wall-clock bound; the lookup runs in a daemon thread."""
+    result = [None]
+
     def _lookup():
         try:
-            return socket.gethostbyaddr(ip_text)[0]
+            result[0] = socket.gethostbyaddr(ip_text)[0]
         except (socket.herror, socket.gaierror, OSError):
-            return None
+            result[0] = None
 
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(_lookup).result(timeout=timeout)
-    except Exception:
-        return None
+    thread = threading.Thread(target=_lookup, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    return result[0] if not thread.is_alive() else None
 
 
 def scan_ip(target_ip):
@@ -219,31 +257,48 @@ def scan_ip(target_ip):
     print(f"\n[GAT-PORTCHECK] Scanning {target_ip}")
     print("Only common TCP ports are checked. This is not a full port scan.\n")
 
+    started_dt = datetime.now(timezone.utc)
     started = time.time()
-    open_ports = []
-    uncertain_ports = []
     hostname = safe_reverse_dns(target_ip)
 
-    for port, service in COMMON_PORTS.items():
-        result = scan_port(target_ip, port)
+    ports = list(COMMON_PORTS.items())
+    results = {}
+    with ThreadPoolExecutor(max_workers=min(32, len(ports))) as pool:
+        futures = {
+            pool.submit(scan_port, target_ip, port): (port, service)
+            for port, service in ports
+        }
+        for fut in as_completed(futures):
+            port, service = futures[fut]
+            try:
+                results[port] = fut.result()
+            except Exception as exc:
+                log_error(f"Port check {target_ip}:{port}", exc)
+                results[port] = None
+
+    open_ports = []
+    uncertain_ports = []
+    for port, service in ports:
+        result = results.get(port)
         if result is True:
             open_ports.append({"port": port, "service": service, "state": "open"})
             log(f"[OPEN] {target_ip}:{port} ({service})")
         elif result is None:
             uncertain_ports.append(port)
-            print(f"[?] {port}/{service}: check failed")
+            print(f"[?] {port}/{service}: check failed or filtered")
         else:
             print(f"[-] {port}/{service}: not open")
 
     duration = round(time.time() - started, 3)
-    timestamp = datetime.now(timezone.utc).isoformat()
+    completed_dt = datetime.now(timezone.utc)
 
     report = {
         "tool": APP_NAME,
         "version": VERSION,
         "target": target_ip,
         "hostname": hostname,
-        "started_at_utc": timestamp,
+        "started_at_utc": started_dt.isoformat(),
+        "completed_at_utc": completed_dt.isoformat(),
         "duration_seconds": duration,
         "ports_checked": len(COMMON_PORTS),
         "open_ports": open_ports,
@@ -252,15 +307,23 @@ def scan_ip(target_ip):
     }
 
     safe_ip = target_ip.replace(".", "_")
-    report_path = REPORTS_DIR / f"scan_{safe_ip}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    report_path = (
+        REPORTS_DIR
+        / f"scan_{safe_ip}_{started_dt.strftime('%Y%m%d_%H%M%S')}.json"
+    )
     try:
-        report_path.write_text(json.dumps(report, indent=4), encoding="utf-8")
+        report_path.write_text(
+            json.dumps(report, indent=4, ensure_ascii=False),
+            encoding="utf-8",
+        )
         with closing(connect_db()) as db, db:
             db.execute(
                 """INSERT INTO scans
-                   (target_ip, started_at, duration_seconds, open_ports_json, report_path)
+                   (target_ip, started_at, duration_seconds,
+                    open_ports_json, report_path)
                    VALUES (?, ?, ?, ?, ?)""",
-                (target_ip, timestamp, duration, json.dumps(open_ports), str(report_path))
+                (target_ip, started_dt.isoformat(), duration,
+                 json.dumps(open_ports), str(report_path))
             )
             db.execute(
                 """INSERT INTO devices (ip, mac, hostname, last_seen, source)
@@ -269,7 +332,7 @@ def scan_ip(target_ip):
                      hostname=COALESCE(excluded.hostname, devices.hostname),
                      last_seen=excluded.last_seen,
                      source='GAT-PORTCHECK'""",
-                (target_ip, hostname, timestamp)
+                (target_ip, hostname, completed_dt.isoformat())
             )
         log(f"[REPORT] Saved: {report_path}")
     except OSError as exc:
@@ -283,41 +346,75 @@ def scan_ip(target_ip):
 
 def discover_neighbors():
     """Read the local OS neighbor/ARP cache; does not actively probe the LAN."""
-    system = platform.system().lower()
-    command = ["arp", "-a"] if system in ("windows", "darwin") else ["ip", "neigh"]
+    lines = []
+    got_proc = False
 
-    try:
-        completed = subprocess.run(
-            command, capture_output=True, text=True, timeout=8, check=False
+    # Linux: prefer /proc/net/arp (no subprocess, kernel-backed).
+    proc_arp = Path("/proc/net/arp")
+    if proc_arp.exists():
+        try:
+            content = proc_arp.read_text(encoding="utf-8", errors="replace")
+            all_lines = content.splitlines()
+            lines = all_lines[1:] if all_lines else []  # drop header row
+            got_proc = True
+        except OSError as exc:
+            log_error("Reading /proc/net/arp", exc)
+
+    if not got_proc:
+        system = platform.system().lower()
+        command = (
+            ["arp", "-a"] if system in ("windows", "darwin")
+            else ["ip", "neigh"]
         )
-        output = completed.stdout
-        if completed.returncode != 0 and not output.strip():
-            raise RuntimeError(completed.stderr.strip() or "Neighbor command returned no data.")
-    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-        log_error("Passive neighbor discovery", exc)
-        print(f"[GAT-LANMAP] Could not read neighbor table: {exc}")
-        return []
+        try:
+            completed = subprocess.run(
+                command, capture_output=True, text=True, timeout=8, check=False
+            )
+            output = completed.stdout
+            if completed.returncode != 0 and not output.strip():
+                raise RuntimeError(
+                    completed.stderr.strip() or "Neighbor command returned no data."
+                )
+            lines = output.splitlines()
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            log_error("Passive neighbor discovery", exc)
+            print(f"[GAT-LANMAP] Could not read neighbor table: {exc}")
+            return []
 
     found = {}
     ip_pattern = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
     mac_pattern = re.compile(r"(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}")
 
-    for line in output.splitlines():
+    for line in lines:
         ip_match = ip_pattern.search(line)
         if not ip_match:
             continue
         ip_text = ip_match.group(0)
         try:
-            ip_value = ipaddress.ip_address(ip_text)
-            if ip_value.version != 4:
-                continue
+            ip_value = ipaddress.IPv4Address(ip_text)
         except ValueError:
+            continue
+        # Skip broadcast, multicast, unspecified, loopback.
+        if (ip_value.is_multicast
+                or ip_value.is_unspecified
+                or ip_value.is_loopback
+                or ip_value == ipaddress.IPv4Address("255.255.255.255")):
+            continue
+        # Skip incomplete/failed entries (macOS/Windows/Linux formats).
+        lower = line.lower()
+        if "incomplete" in lower or "failed" in lower:
             continue
 
         mac_match = mac_pattern.search(line)
-        mac = mac_match.group(0).replace("-", ":").lower() if mac_match else None
-        hostname = safe_reverse_dns(ip_text)
+        mac = (
+            mac_match.group(0).replace("-", ":").lower()
+            if mac_match else None
+        )
+        # No MAC or all-zero MAC means unresolved/incomplete entry; skip it.
+        if not mac or mac == "00:00:00:00:00:00":
+            continue
 
+        hostname = safe_reverse_dns(ip_text)
         found[ip_text] = {
             "ip": ip_text,
             "mac": mac,
@@ -333,7 +430,12 @@ def discover_neighbors():
                    ON CONFLICT(ip) DO UPDATE SET
                      mac=COALESCE(excluded.mac, devices.mac),
                      hostname=COALESCE(excluded.hostname, devices.hostname),
-                     last_seen=excluded.last_seen""",
+                     last_seen=excluded.last_seen,
+                     source=CASE
+                       WHEN devices.source = 'GAT-PORTCHECK'
+                         THEN 'GAT-PORTCHECK'
+                       ELSE 'OS neighbor cache'
+                     END""",
                 (device["ip"], device["mac"], device["hostname"], now)
             )
 
@@ -343,9 +445,18 @@ def discover_neighbors():
 
 def generate_map():
     with closing(connect_db()) as db:
-        devices = db.execute(
-            "SELECT ip, mac, hostname, last_seen, source FROM devices ORDER BY ip"
+        rows = db.execute(
+            "SELECT ip, mac, hostname, last_seen, source FROM devices"
         ).fetchall()
+
+    def _sort_key(row):
+        try:
+            return (0, ipaddress.IPv4Address(row["ip"]))
+        except ValueError:
+            return (1, row["ip"])
+
+    devices = sorted(rows, key=_sort_key)
+    generated_at = datetime.now(timezone.utc).isoformat()
 
     cards = []
     for device in devices:
@@ -361,7 +472,10 @@ def generate_map():
             '<br>'.join(html.escape(item) for item in details) + '</p></div>'
         )
 
-    body = "\n".join(cards) if cards else "<p>No devices recorded yet. Run IP Scanner or passive discovery.</p>"
+    body = (
+        "\n".join(cards) if cards
+        else "<p>No devices recorded yet. Run IP Scanner or passive discovery.</p>"
+    )
     page = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -371,6 +485,7 @@ def generate_map():
 <style>
 body{{background:#10151d;color:#e8edf4;font-family:Arial,sans-serif;margin:0;padding:28px}}
 h1{{color:#78d6c6}} .note{{color:#b7c2d0;max-width:850px;line-height:1.5}}
+.meta{{color:#8a95a5;font-size:0.9em;margin-top:4px}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px;margin-top:24px}}
 .device{{background:#1b2633;border:1px solid #34465a;border-radius:10px;padding:16px;overflow-wrap:anywhere}}
 .device h3{{margin-top:0;color:#91c8ff}} .device p{{line-height:1.6;color:#d4dde8}}
@@ -380,11 +495,14 @@ h1{{color:#78d6c6}} .note{{color:#b7c2d0;max-width:850px;line-height:1.5}}
 <h1>GREY AREA TEAM -- Network Map</h1>
 <p class="note">Devices listed below were observed in the computer's neighbor/ARP cache or added by GAT scans.
 Cards show recorded devices; connections between them are not inferred. This is not a physical network topology map.</p>
+<p class="meta">Generated: {html.escape(generated_at)}</p>
 <div class="grid">{body}</div>
 </body>
 </html>"""
 
-    MAP_PATH.write_text(page, encoding="utf-8")
+    tmp_path = MAP_PATH.with_suffix(".tmp")
+    tmp_path.write_text(page, encoding="utf-8")
+    tmp_path.replace(MAP_PATH)
     log(f"[GAT-LANMAP] Map saved: {MAP_PATH}")
     return MAP_PATH
 
@@ -407,8 +525,12 @@ def run_ip_scan_workflow():
     scan_ip(target)
     print("\n[GAT-LANMAP] Updating passive network inventory...")
     discover_neighbors()
-    map_file = generate_map()
-    print(f"\nBoth tools have finished. Open this map in your browser:\n{map_file}")
+    try:
+        map_file = generate_map()
+        print(f"\nBoth tools have finished. Open this map in your browser:\n{map_file}")
+    except OSError as exc:
+        log_error("Generating network map", exc)
+        print(f"[ERROR] Could not write map: {exc}")
 
 
 def add_vulnerability():
@@ -426,16 +548,31 @@ def add_vulnerability():
     if severity not in ("Critical", "High", "Medium", "Low", "Unknown"):
         print("Invalid severity.")
         return
+    if reference:
+        parsed = urlparse(reference)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            print("Reference URL must be a valid http:// or https:// URL.")
+            return
 
     with closing(connect_db()) as db, db:
-        db.execute(
+        cursor = db.execute(
             """INSERT INTO vulnerabilities
-               (cve, product, affected_version, severity, summary, reference_url, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+               (cve, product, affected_version, severity, summary,
+                reference_url, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT DO NOTHING""",
             (cve, product, version, severity, summary, reference,
              datetime.now(timezone.utc).isoformat())
         )
-    log(f"[GAT-VULNDB] Added local record {cve}.")
+        added = cursor.rowcount > 0
+
+    if added:
+        log(f"[GAT-VULNDB] Added local record {cve}.")
+    else:
+        print(
+            f"Record for {cve} / {product} {version} already exists "
+            "(not duplicated)."
+        )
 
 
 def add_inventory():
@@ -452,16 +589,25 @@ def add_inventory():
         return
 
     with closing(connect_db()) as db, db:
-        db.execute(
+        cursor = db.execute(
             """INSERT INTO inventory (device_ip, product, version, added_at)
-               VALUES (?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT DO NOTHING""",
             (ip_text, product, version, datetime.now(timezone.utc).isoformat())
         )
-    log(f"[INVENTORY] Added {product} {version} for {ip_text}.")
+        added = cursor.rowcount > 0
+
+    if added:
+        log(f"[INVENTORY] Added {product} {version} for {ip_text}.")
+    else:
+        print(
+            f"Inventory entry for {ip_text} / {product} {version} already "
+            "exists (not duplicated)."
+        )
 
 
 def audit_inventory():
-    """Exact product and version comparison; results are leads, not proof of exploitability."""
+    """Exact product and version comparison; results are leads, not proof."""
     with closing(connect_db()) as db, db:
         inventory = db.execute("SELECT * FROM inventory").fetchall()
         vulnerabilities = db.execute("SELECT * FROM vulnerabilities").fetchall()
@@ -471,34 +617,47 @@ def audit_inventory():
         for item in inventory:
             for vuln in vulnerabilities:
                 if (item["product"].casefold() == vuln["product"].casefold()
-                        and item["version"].casefold() == vuln["affected_version"].casefold()):
+                        and item["version"].casefold()
+                        == vuln["affected_version"].casefold()):
                     db.execute(
                         """INSERT INTO findings
-                           (device_ip, cve, product, installed_version, severity, summary, checked_at)
+                           (device_ip, cve, product, installed_version,
+                            severity, summary, checked_at)
                            VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        (item["device_ip"], vuln["cve"], item["product"], item["version"],
-                         vuln["severity"], vuln["summary"], datetime.now(timezone.utc).isoformat())
+                        (item["device_ip"], vuln["cve"], item["product"],
+                         item["version"], vuln["severity"], vuln["summary"],
+                         datetime.now(timezone.utc).isoformat())
                     )
                     count += 1
 
     log(f"[GAT-VULNDB] Exact-match review complete: {count} potential finding(s).")
-    print("Important: matches are leads for manual verification, not proof that a device is exploitable.")
+    print(
+        "Important: matches are leads for manual verification, not proof "
+        "that a device is exploitable."
+    )
 
 
 def show_dashboard():
     with closing(connect_db()) as db:
         counts = {
-            "Known devices": db.execute("SELECT COUNT(*) FROM devices").fetchone()[0],
-            "Inventory entries": db.execute("SELECT COUNT(*) FROM inventory").fetchone()[0],
-            "Local vulnerability records": db.execute("SELECT COUNT(*) FROM vulnerabilities").fetchone()[0],
-            "Potential exact-match findings": db.execute("SELECT COUNT(*) FROM findings").fetchone()[0],
-            "Recorded IP scans": db.execute("SELECT COUNT(*) FROM scans").fetchone()[0],
+            "Known devices": db.execute(
+                "SELECT COUNT(*) FROM devices").fetchone()[0],
+            "Inventory entries": db.execute(
+                "SELECT COUNT(*) FROM inventory").fetchone()[0],
+            "Local vulnerability records": db.execute(
+                "SELECT COUNT(*) FROM vulnerabilities").fetchone()[0],
+            "Potential exact-match findings": db.execute(
+                "SELECT COUNT(*) FROM findings").fetchone()[0],
+            "Recorded IP scans": db.execute(
+                "SELECT COUNT(*) FROM scans").fetchone()[0],
         }
         severity = db.execute(
-            "SELECT severity, COUNT(*) AS total FROM findings GROUP BY severity"
+            "SELECT severity, COUNT(*) AS total FROM findings "
+            "GROUP BY severity"
         ).fetchall()
         recent = db.execute(
-            "SELECT target_ip, started_at, duration_seconds FROM scans ORDER BY id DESC LIMIT 5"
+            "SELECT target_ip, started_at, duration_seconds FROM scans "
+            "ORDER BY id DESC LIMIT 5"
         ).fetchall()
 
     print("\n" + "=" * 48)
@@ -515,7 +674,10 @@ def show_dashboard():
     print("\nRecent scans:")
     if recent:
         for row in recent:
-            print(f"  {row['target_ip']} | {row['started_at']} | {row['duration_seconds']} sec")
+            print(
+                f"  {row['target_ip']} | {row['started_at']} | "
+                f"{row['duration_seconds']} sec"
+            )
     else:
         print("  No scans yet.")
 
@@ -531,9 +693,10 @@ def show_history():
         print("No scan history yet.")
         return
     for row in rows:
+        report = row["report_path"] or "(not saved)"
         print(
             f"#{row['id']}  {row['target_ip']}  {row['started_at']}  "
-            f"{row['duration_seconds']} sec\n    Report: {row['report_path']}"
+            f"{row['duration_seconds']} sec\n    Report: {report}"
         )
 
 
@@ -555,7 +718,8 @@ def show_vulnerabilities():
 
 def main_menu():
     while True:
-        print(f"""
+        try:
+            print(f"""
 ==================================================
  {APP_NAME} -- GAT {VERSION}
 ==================================================
@@ -569,15 +733,22 @@ def main_menu():
 [8] View local vulnerability records
 [9] Exit
 """)
-        choice = input("GAT> ").strip()
+            choice = input("GAT> ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nGAT shutting down. Stay on the defensive side.")
+            break
 
         try:
             if choice == "1":
                 run_ip_scan_workflow()
             elif choice == "2":
                 discover_neighbors()
-                path = generate_map()
-                print(f"Map saved to: {path}")
+                try:
+                    path = generate_map()
+                    print(f"Map saved to: {path}")
+                except OSError as exc:
+                    log_error("Generating network map", exc)
+                    print(f"[ERROR] Could not write map: {exc}")
             elif choice == "3":
                 add_vulnerability()
             elif choice == "4":
@@ -601,7 +772,11 @@ def main_menu():
             log_error("Unexpected menu error", exc)
             print(f"[ERROR] {exc}")
 
-        input("\nPress Enter to return to the menu...")
+        try:
+            input("\nPress Enter to return to the menu...")
+        except (KeyboardInterrupt, EOFError):
+            print("\nGAT shutting down. Stay on the defensive side.")
+            break
 
 
 def main():
@@ -613,22 +788,33 @@ def main():
     args = parser.parse_args()
 
     setup()
-    if args.ip:
-        try:
-            target = validate_ipv4(args.ip)
-        except argparse.ArgumentTypeError as exc:
-            parser.error(str(exc))
-        print("Use this only for a system you own or are authorized to assess.")
-        approval = input(f"Confirm authorization for {target} (y/N): ").strip().lower()
-        if approval == "y":
-            scan_ip(target)
-            discover_neighbors()
-            print(f"Network map: {generate_map()}")
-        else:
-            print("Cancelled.")
-        return
+    try:
+        if args.ip:
+            try:
+                target = validate_ipv4(args.ip)
+            except argparse.ArgumentTypeError as exc:
+                parser.error(str(exc))
+            print("Use this only for a system you own or are authorized to assess.")
+            approval = input(
+                f"Confirm authorization for {target} (y/N): "
+            ).strip().lower()
+            if approval == "y":
+                scan_ip(target)
+                discover_neighbors()
+                try:
+                    map_file = generate_map()
+                    print(f"Network map: {map_file}")
+                except OSError as exc:
+                    log_error("Generating network map", exc)
+                    print(f"[ERROR] Could not write map: {exc}")
+            else:
+                print("Cancelled.")
+            return
 
-    main_menu()
+        main_menu()
+    except KeyboardInterrupt:
+        print("\nGAT shutting down. Stay on the defensive side.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":
