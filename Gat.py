@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GREY AREA TEAM (GAT) 1.2
+GREY AREA TEAM (GAT) 1.3
 Single-file defensive network inventory and auditing toolkit.
 
 Features:
@@ -8,7 +8,7 @@ Features:
 - GAT-LANMAP: passive neighbor-table discovery and HTML network map
 - GAT-VULNDB: local manually maintained vulnerability records
 - Inventory correlation: exact product/version matches only
-- Dashboard, scan history, rotating logs
+- Dashboard, scan history, findings view/export, rotating logs
 
 Use only on systems and networks you own or are explicitly authorized to assess.
 Standard library only. Python 3.13 compatible.
@@ -16,6 +16,22 @@ Standard library only. Python 3.13 compatible.
 GAT is an independent project. It is not affiliated with, endorsed by, or
 sponsored by the Nmap Project or any other network-scanning vendor. GAT does
 not include, link to, or wrap any third-party scanning software.
+
+1.3 changes (patch release over 1.2):
+- FIX: macOS `arp -a` prints MACs without leading zeros (0:1b:63:...); these
+  were silently dropped. MACs are now parsed leniently and zero-padded.
+- FIX: empty /proc/net/arp (containers, some VMs) now falls back to `ip neigh`.
+- FIX: product/version matching ignores case AND extra whitespace, so
+  "Apache  HTTPD" and "apache httpd" no longer miss each other.
+- FIX: empty optional reference URL is stored as NULL instead of "".
+- FIX: refuse unspecified/multicast/broadcast scan targets.
+- FIX: stderr is UTF-8 safe too; SQLite waits on a locked DB instead of failing.
+- FIX: reverse DNS for neighbors is now parallel (was serial, up to 0.6s each).
+- NEW: audit prints its findings; [9] view inventory/findings, [10] export
+  findings to JSON; dashboard sorts severities Critical -> Low.
+- NEW: network map cards show open ports from the latest scan.
+- NEW: scan flags a host that answered nothing (down or fully filtered).
+- NEW: CLI flags --map, --audit, --version for non-interactive use.
 """
 
 from __future__ import annotations
@@ -41,11 +57,12 @@ import threading
 import time
 from urllib.parse import urlparse
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 APP_NAME = "GREY AREA TEAM"
-VERSION = "1.2"
+VERSION = "1.3"
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -70,6 +87,12 @@ COMMON_PORTS = {
     5432: "PostgreSQL",
     8080: "HTTP-ALT",
 }
+
+SEVERITIES = ("Critical", "High", "Medium", "Low", "Unknown")
+SEVERITY_ORDER_SQL = (
+    "CASE severity WHEN 'Critical' THEN 0 WHEN 'High' THEN 1 "
+    "WHEN 'Medium' THEN 2 WHEN 'Low' THEN 3 ELSE 4 END"
+)
 
 scan_logger = logging.getLogger("gat.scan")
 error_logger = logging.getLogger("gat.error")
@@ -109,7 +132,8 @@ def setup():
 
 def log(message, level="info"):
     print(message)
-    getattr(scan_logger, level.lower(), scan_logger.info)(message)
+    logger_method = getattr(scan_logger, str(level).lower(), None)
+    (logger_method or scan_logger.info)(message)
 
 
 def log_error(context, exc):
@@ -117,8 +141,19 @@ def log_error(context, exc):
     scan_logger.error("%s: %s", context, exc)
 
 
+def clean(text):
+    """Trim and collapse internal whitespace (keeps original casing)."""
+    return " ".join(str(text).split())
+
+
+def norm(text):
+    """Comparison form: collapsed whitespace + casefold."""
+    return clean(text).casefold()
+
+
 def connect_db():
-    connection = sqlite3.connect(DB_PATH)
+    # timeout: wait for a locked database instead of failing immediately.
+    connection = sqlite3.connect(DB_PATH, timeout=10)
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -209,6 +244,10 @@ def validate_ipv4(value):
         address = ipaddress.ip_address(value.strip())
         if address.version != 4:
             raise ValueError("Only IPv4 addresses are supported.")
+        if (address.is_unspecified or address.is_multicast
+                or address == ipaddress.IPv4Address("255.255.255.255")):
+            raise ValueError("Unspecified, multicast and broadcast addresses "
+                             "are not valid scan targets.")
         return str(address)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"Invalid IPv4 address: {exc}") from exc
@@ -292,6 +331,14 @@ def scan_ip(target_ip):
     duration = round(time.time() - started, 3)
     completed_dt = datetime.now(timezone.utc)
 
+    # Every port undetermined: nothing answered (host down, or fully filtered).
+    no_response = len(uncertain_ports) == len(ports)
+    if no_response:
+        print(
+            "\n[!] No port gave a definite answer. The host may be offline, "
+            "unreachable, or behind a firewall that drops traffic."
+        )
+
     report = {
         "tool": APP_NAME,
         "version": VERSION,
@@ -303,6 +350,7 @@ def scan_ip(target_ip):
         "ports_checked": len(COMMON_PORTS),
         "open_ports": open_ports,
         "undetermined_ports": uncertain_ports,
+        "no_response": no_response,
         "note": "A port not listed as open is not confirmed vulnerable or secure.",
     }
 
@@ -351,49 +399,19 @@ def scan_ip(target_ip):
     return report
 
 
-def discover_neighbors():
-    """Read the local OS neighbor/ARP cache; does not actively probe the LAN."""
-    lines = []
-    got_proc = False
+_IP_PATTERN = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+# 1-2 hex digits per octet: macOS prints "0:1b:63:84:45:e6" without padding.
+_MAC_PATTERN = re.compile(
+    r"(?<![0-9a-fA-F:\-])(?:[0-9a-fA-F]{1,2}[:\-]){5}[0-9a-fA-F]{1,2}"
+    r"(?![0-9a-fA-F:\-])"
+)
 
-    # Linux: prefer /proc/net/arp (no subprocess, kernel-backed).
-    proc_arp = Path("/proc/net/arp")
-    if proc_arp.exists():
-        try:
-            content = proc_arp.read_text(encoding="utf-8", errors="replace")
-            all_lines = content.splitlines()
-            lines = all_lines[1:] if all_lines else []  # drop header row
-            got_proc = True
-        except OSError as exc:
-            log_error("Reading /proc/net/arp", exc)
 
-    if not got_proc:
-        system = platform.system().lower()
-        command = (
-            ["arp", "-a"] if system in ("windows", "darwin")
-            else ["ip", "neigh"]
-        )
-        try:
-            completed = subprocess.run(
-                command, capture_output=True, text=True, timeout=8, check=False
-            )
-            output = completed.stdout
-            if completed.returncode != 0 and not output.strip():
-                raise RuntimeError(
-                    completed.stderr.strip() or "Neighbor command returned no data."
-                )
-            lines = output.splitlines()
-        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-            log_error("Passive neighbor discovery", exc)
-            print(f"[GAT-LANMAP] Could not read neighbor table: {exc}")
-            return []
-
+def parse_neighbor_lines(lines):
+    """Parse arp / ip neigh / /proc/net/arp text into {ip: mac}."""
     found = {}
-    ip_pattern = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
-    mac_pattern = re.compile(r"(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}")
-
     for line in lines:
-        ip_match = ip_pattern.search(line)
+        ip_match = _IP_PATTERN.search(line)
         if not ip_match:
             continue
         ip_text = ip_match.group(0)
@@ -412,22 +430,73 @@ def discover_neighbors():
         if "incomplete" in lower or "failed" in lower:
             continue
 
-        mac_match = mac_pattern.search(line)
-        mac = (
-            mac_match.group(0).replace("-", ":").lower()
-            if mac_match else None
-        )
-        # No MAC, all-zero MAC (unresolved) or all-ff MAC (broadcast,
-        # e.g. 192.168.1.255 in Windows arp -a) means: skip.
-        if not mac or mac in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+        mac_match = _MAC_PATTERN.search(line)
+        if not mac_match:
             continue
+        mac = ":".join(
+            part.zfill(2) for part in re.split(r"[:\-]", mac_match.group(0))
+        ).lower()
+        # All-zero MAC (unresolved) or all-ff MAC (broadcast, e.g.
+        # 192.168.1.255 in Windows arp -a) means: skip.
+        if mac in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+            continue
+        found[ip_text] = mac
+    return found
 
-        hostname = safe_reverse_dns(ip_text)
-        found[ip_text] = {
-            "ip": ip_text,
-            "mac": mac,
-            "hostname": hostname,
-        }
+
+def read_neighbor_output():
+    """Return raw neighbor-table lines, or None if the table can't be read."""
+    lines = []
+
+    # Linux: prefer /proc/net/arp (no subprocess, kernel-backed).
+    proc_arp = Path("/proc/net/arp")
+    if proc_arp.exists():
+        try:
+            content = proc_arp.read_text(encoding="utf-8", errors="replace")
+            lines = content.splitlines()[1:]  # drop header row
+        except OSError as exc:
+            log_error("Reading /proc/net/arp", exc)
+
+    # Fall back to the command when /proc is missing, unreadable, or empty.
+    if not lines:
+        system = platform.system().lower()
+        command = (
+            ["arp", "-a"] if system in ("windows", "darwin")
+            else ["ip", "neigh"]
+        )
+        try:
+            completed = subprocess.run(
+                command, capture_output=True, text=True, timeout=8, check=False
+            )
+            output = completed.stdout
+            if completed.returncode != 0 and not output.strip():
+                raise RuntimeError(
+                    completed.stderr.strip() or "Neighbor command returned no data."
+                )
+            lines = output.splitlines()
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            log_error("Passive neighbor discovery", exc)
+            print(f"[GAT-LANMAP] Could not read neighbor table: {exc}")
+            return None
+    return lines
+
+
+def discover_neighbors():
+    """Read the local OS neighbor/ARP cache; does not actively probe the LAN."""
+    lines = read_neighbor_output()
+    if lines is None:
+        return []
+
+    entries = parse_neighbor_lines(lines)
+
+    # Reverse DNS in parallel; each lookup is already wall-clock bounded.
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(entries)))) as pool:
+        names = dict(zip(entries, pool.map(safe_reverse_dns, entries)))
+
+    found = {
+        ip: {"ip": ip, "mac": mac, "hostname": names.get(ip)}
+        for ip, mac in entries.items()
+    }
 
     now = datetime.now(timezone.utc).isoformat()
     try:
@@ -454,11 +523,31 @@ def discover_neighbors():
     return list(found.values())
 
 
+def latest_open_ports():
+    """{ip: 'port/service, ...'} from the most recent scan of each device."""
+    summary = {}
+    with closing(connect_db()) as db:
+        rows = db.execute(
+            "SELECT target_ip, open_ports_json FROM scans WHERE id IN "
+            "(SELECT MAX(id) FROM scans GROUP BY target_ip)"
+        ).fetchall()
+    for row in rows:
+        try:
+            ports = json.loads(row["open_ports_json"])
+        except (TypeError, ValueError):
+            continue
+        summary[row["target_ip"]] = (
+            ", ".join(f"{p['port']}/{p['service']}" for p in ports) or "none found"
+        )
+    return summary
+
+
 def generate_map():
     with closing(connect_db()) as db:
         rows = db.execute(
             "SELECT ip, mac, hostname, last_seen, source FROM devices"
         ).fetchall()
+    port_summary = latest_open_ports()
 
     def _sort_key(row):
         try:
@@ -478,6 +567,8 @@ def generate_map():
             f"Source: {device['source']}",
             f"Last seen: {device['last_seen']}",
         ]
+        if device["ip"] in port_summary:
+            details.append(f"Open ports (last scan): {port_summary[device['ip']]}")
         cards.append(
             '<div class="device"><h3>' + html.escape(name) + '</h3><p>' +
             '<br>'.join(html.escape(item) for item in details) + '</p></div>'
@@ -529,7 +620,7 @@ def run_ip_scan_workflow():
     confirm = input(
         f"Confirm you own or are authorized to assess {target}. Continue? (y/N): "
     ).strip().lower()
-    if confirm != "y":
+    if confirm not in ("y", "yes"):
         print("Scan cancelled.")
         return
 
@@ -546,19 +637,26 @@ def run_ip_scan_workflow():
 
 def add_vulnerability():
     print("\n[GAT-VULNDB] Add a local vulnerability record")
-    cve = input("CVE/reference ID (e.g. CVE-2025-12345): ").strip()
-    product = input("Exact product name: ").strip()
-    version = input("Affected version (exact version only): ").strip()
-    severity = input("Severity (Critical/High/Medium/Low/Unknown): ").strip().title()
-    summary = input("Short summary: ").strip()
+    cve = clean(input("CVE/reference ID (e.g. CVE-2025-12345): "))
+    product = clean(input("Exact product name: "))
+    version = clean(input("Affected version (exact version only): "))
+    severity = clean(
+        input("Severity (Critical/High/Medium/Low/Unknown): ")
+    ).title()
+    summary = clean(input("Short summary: "))
     reference = input("Reference URL (optional): ").strip()
 
     if not all((cve, product, version, severity, summary)):
         print("Required fields cannot be blank.")
         return
-    if severity not in ("Critical", "High", "Medium", "Low", "Unknown"):
+    if severity not in SEVERITIES:
         print("Invalid severity.")
         return
+    if cve.lower().startswith("cve-"):
+        cve = cve.upper()
+        if not re.fullmatch(r"CVE-\d{4}-\d{4,}", cve):
+            print("CVE IDs look like CVE-2025-12345.")
+            return
     if reference:
         parsed = urlparse(reference)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -572,7 +670,7 @@ def add_vulnerability():
                 reference_url, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT DO NOTHING""",
-            (cve, product, version, severity, summary, reference,
+            (cve, product, version, severity, summary, reference or None,
              datetime.now(timezone.utc).isoformat())
         )
         added = cursor.rowcount > 0
@@ -593,8 +691,8 @@ def add_inventory():
     except argparse.ArgumentTypeError as exc:
         print(f"[ERROR] {exc}")
         return
-    product = input("Installed product/software name: ").strip()
-    version = input("Installed version: ").strip()
+    product = clean(input("Installed product/software name: "))
+    version = clean(input("Installed version: "))
     if not product or not version:
         print("Product and version are required.")
         return
@@ -624,15 +722,17 @@ def audit_inventory():
         vulnerabilities = db.execute("SELECT * FROM vulnerabilities").fetchall()
         db.execute("DELETE FROM findings")
 
+        # norm() also collapses whitespace, so older rows entered with odd
+        # spacing still match.
         vuln_index = {}
         for vuln in vulnerabilities:
-            key = (vuln["product"].casefold(), vuln["affected_version"].casefold())
+            key = (norm(vuln["product"]), norm(vuln["affected_version"]))
             vuln_index.setdefault(key, []).append(vuln)
 
         checked_at = datetime.now(timezone.utc).isoformat()
         count = 0
         for item in inventory:
-            key = (item["product"].casefold(), item["version"].casefold())
+            key = (norm(item["product"]), norm(item["version"]))
             for vuln in vuln_index.get(key, ()):
                 db.execute(
                     """INSERT INTO findings
@@ -650,6 +750,66 @@ def audit_inventory():
         "Important: matches are leads for manual verification, not proof "
         "that a device is exploitable."
     )
+    return count
+
+
+def fetch_findings():
+    with closing(connect_db()) as db:
+        return db.execute(
+            "SELECT device_ip, cve, product, installed_version, severity, "
+            f"summary, checked_at FROM findings ORDER BY {SEVERITY_ORDER_SQL}, "
+            "device_ip, cve"
+        ).fetchall()
+
+
+def show_findings():
+    rows = fetch_findings()
+    print("\n[GAT-VULNDB] Potential findings (leads for manual verification)")
+    if not rows:
+        print("None recorded. Run the audit (option 5) after adding records.")
+        return
+    for row in rows:
+        print(f"\n{row['severity']:<9} {row['cve']}  on {row['device_ip']}")
+        print(f"  {row['product']} {row['installed_version']}")
+        print(f"  {row['summary']}")
+
+
+def show_inventory():
+    with closing(connect_db()) as db:
+        rows = db.execute(
+            "SELECT device_ip, product, version, added_at FROM inventory "
+            "ORDER BY device_ip, product"
+        ).fetchall()
+    print("\n[INVENTORY] Software inventory")
+    if not rows:
+        print("No inventory entries yet.")
+    for row in rows:
+        print(f"  {row['device_ip']:<15} {row['product']} {row['version']}")
+    show_findings()
+
+
+def export_findings():
+    rows = fetch_findings()
+    stamp = datetime.now(timezone.utc)
+    path = REPORTS_DIR / f"audit_{stamp.strftime('%Y%m%d_%H%M%S')}.json"
+    payload = {
+        "tool": APP_NAME,
+        "version": VERSION,
+        "generated_at_utc": stamp.isoformat(),
+        "finding_count": len(rows),
+        "findings": [dict(row) for row in rows],
+        "note": "Exact product/version matches are leads, not proof of exploitability.",
+    }
+    try:
+        path.write_text(
+            json.dumps(payload, indent=4, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError as exc:
+        log_error("Exporting findings", exc)
+        print(f"[ERROR] Could not write report: {exc}")
+        return None
+    log(f"[REPORT] Findings exported: {path}")
+    return path
 
 
 def show_dashboard():
@@ -668,7 +828,7 @@ def show_dashboard():
         }
         severity = db.execute(
             "SELECT severity, COUNT(*) AS total FROM findings "
-            "GROUP BY severity"
+            f"GROUP BY severity ORDER BY {SEVERITY_ORDER_SQL}"
         ).fetchall()
         recent = db.execute(
             "SELECT target_ip, started_at, duration_seconds FROM scans "
@@ -731,6 +891,18 @@ def show_vulnerabilities():
         print(f"  {row['summary']}")
 
 
+def map_only():
+    discover_neighbors()
+    try:
+        path = generate_map()
+        print(f"Map saved to: {path}")
+        return path
+    except OSError as exc:
+        log_error("Generating network map", exc)
+        print(f"[ERROR] Could not write map: {exc}")
+        return None
+
+
 def main_menu():
     while True:
         try:
@@ -738,17 +910,19 @@ def main_menu():
 ==================================================
  {APP_NAME} -- GAT {VERSION}
 ==================================================
-[1] IP Scanner + automatic Network Map
-[2] Network Map only (passive discovery)
-[3] Add local vulnerability record
-[4] Add software inventory entry
-[5] Audit inventory against local vulnerability records
-[6] Security Dashboard
-[7] Scan History
-[8] View local vulnerability records
-[9] Exit
+[1]  IP Scanner + automatic Network Map
+[2]  Network Map only (passive discovery)
+[3]  Add local vulnerability record
+[4]  Add software inventory entry
+[5]  Audit inventory against local vulnerability records
+[6]  Security Dashboard
+[7]  Scan History
+[8]  View local vulnerability records
+[9]  View inventory and findings
+[10] Export findings to JSON
+[0]  Exit
 """)
-            choice = input("GAT> ").strip()
+            choice = input("GAT> ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             print("\nGAT shutting down. Stay on the defensive side.")
             break
@@ -757,19 +931,14 @@ def main_menu():
             if choice == "1":
                 run_ip_scan_workflow()
             elif choice == "2":
-                discover_neighbors()
-                try:
-                    path = generate_map()
-                    print(f"Map saved to: {path}")
-                except OSError as exc:
-                    log_error("Generating network map", exc)
-                    print(f"[ERROR] Could not write map: {exc}")
+                map_only()
             elif choice == "3":
                 add_vulnerability()
             elif choice == "4":
                 add_inventory()
             elif choice == "5":
                 audit_inventory()
+                show_findings()
             elif choice == "6":
                 show_dashboard()
             elif choice == "7":
@@ -777,10 +946,16 @@ def main_menu():
             elif choice == "8":
                 show_vulnerabilities()
             elif choice == "9":
+                show_inventory()
+            elif choice == "10":
+                path = export_findings()
+                if path:
+                    print(f"Findings exported to: {path}")
+            elif choice in ("0", "q", "quit", "exit"):
                 print("GAT shutting down. Stay on the defensive side.")
                 break
             else:
-                print("Choose a number from 1 to 9.")
+                print("Choose a number from 0 to 10.")
         except KeyboardInterrupt:
             print("\nOperation cancelled.")
         except EOFError:
@@ -804,6 +979,17 @@ def main():
         type=validate_ipv4,
         help="Scan one IPv4 address, then update the passive network map."
     )
+    parser.add_argument(
+        "--map", action="store_true",
+        help="Read the neighbor cache, rebuild the network map, and exit."
+    )
+    parser.add_argument(
+        "--audit", action="store_true",
+        help="Audit inventory against local vulnerability records and exit."
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"{APP_NAME} {VERSION}"
+    )
     args = parser.parse_args()
 
     setup()
@@ -817,7 +1003,7 @@ def main():
                 ).strip().lower()
             except EOFError:
                 approval = ""
-            if approval == "y":
+            if approval in ("y", "yes"):
                 scan_ip(target)
                 discover_neighbors()
                 try:
@@ -828,6 +1014,15 @@ def main():
                     print(f"[ERROR] Could not write map: {exc}")
             else:
                 print("Cancelled.")
+            return
+
+        if args.map:
+            map_only()
+            return
+
+        if args.audit:
+            audit_inventory()
+            show_findings()
             return
 
         main_menu()
