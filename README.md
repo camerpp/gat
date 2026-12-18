@@ -21,7 +21,25 @@ Single-file defensive network inventory and auditing toolkit built with the Pyth
 * **Scan targets:** unspecified (`0.0.0.0`), multicast and broadcast addresses are rejected.
 * **Robustness:** stderr is UTF-8 safe, SQLite waits on a locked database instead of failing immediately, and `log()` tolerates unknown level names.
 * **Faster discovery:** reverse DNS for neighbors now runs in parallel instead of one at a time.
-
+1.4 changes (patch release over 1.3):
+* - FIX: `arp -a` / `ip neigh` output is decoded with errors="replace"; a
+*  localized Windows/macOS header with odd bytes used to raise an uncaught
+* **UnicodeDecodeError and abort discovery.
+* FIX: an empty /proc/net/arp followed by a missing/failing `ip` command no
+* longer prints a misleading "could not read neighbor table" error; it is
+*   treated as an empty table.
+* FIX: reverse DNS worker catches every exception (e.g. UnicodeError on
+* malformed PTR names) instead of dumping a thread traceback.
+* FIX: a scan that got no answer at all is now recorded as such; the network
+* map shows "no response" instead of the misleading "none found".
+* FIX: scan duration uses a monotonic clock (immune to clock changes).
+* FIX: malformed scan rows can no longer crash map generation.
+* FIX: a malformed reference URL (e.g. "http://[abc") is rejected cleanly.
+* FIX: --ip / --map / --audit are mutually exclusive (previously the extra
+* flags were silently ignored).
+* FIX: startup failures (unwritable folder, corrupt/locked DB) give a clear
+* message and exit code 1 instead of a traceback.
+* FIX: a failed map write no longer leaves a stale .tmp file behind.
 ### Upgrades
 
 * The audit now prints its findings; findings and the dashboard are sorted Critical to Low.
