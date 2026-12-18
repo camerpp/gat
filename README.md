@@ -1,4 +1,7 @@
 # GREY AREA TEAM (GAT) 1.4
+## AI Disclosure
+Concept, architecture, scope, and testing by me.
+Code assistance and refactoring by AI (OpenAI, Gemini, DeepSeek, Claude).
 
 Single-file defensive network inventory and auditing toolkit built with the Python standard library only (Python 3.13+).
 
