@@ -22,3 +22,10 @@
 * New CLI flags: `--map`, `--audit`, `--version`.
 * CVE IDs are checked against the `CVE-YYYY-NNNN` format (other reference IDs are still accepted).
 * Neighbor-table parsing is now its own function (`parse_neighbor_lines`) so it can be tested.
+## AI Disclosure & Disclaimer
+
+* **Human author role:** Concept, architecture, scope, menu/CLI design, safety rules, authorization gates, testing, and final review were designed and directed by the human author.
+* **AI assistance:** Code generation, refactoring, bug auditing, and optimization were assisted by AI models (OpenAI, Gemini, DeepSeek, and Claude).
+* **Human accountability:** All functionality is locally reviewed, tested, and run at the user's discretion. AI-assisted code is not treated as infallible—outputs from this tool are informational leads for manual verification, not proof of vulnerability or exploitability.
+* **Offline by design:** GAT does not call AI APIs, cloud services, or external telemetry at runtime. It is a standalone Python standard-library script.
+* **Ethical scope:** Use only on systems and networks you own or are explicitly authorized to assess.
