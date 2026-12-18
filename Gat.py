@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GREY AREA TEAM (GAT) 1.3
+GREY AREA TEAM (GAT) 1.4
 Single-file defensive network inventory and auditing toolkit.
 
 Features:
@@ -17,21 +17,25 @@ GAT is an independent project. It is not affiliated with, endorsed by, or
 sponsored by the Nmap Project or any other network-scanning vendor. GAT does
 not include, link to, or wrap any third-party scanning software.
 
-1.3 changes (patch release over 1.2):
-- FIX: macOS `arp -a` prints MACs without leading zeros (0:1b:63:...); these
-  were silently dropped. MACs are now parsed leniently and zero-padded.
-- FIX: empty /proc/net/arp (containers, some VMs) now falls back to `ip neigh`.
-- FIX: product/version matching ignores case AND extra whitespace, so
-  "Apache  HTTPD" and "apache httpd" no longer miss each other.
-- FIX: empty optional reference URL is stored as NULL instead of "".
-- FIX: refuse unspecified/multicast/broadcast scan targets.
-- FIX: stderr is UTF-8 safe too; SQLite waits on a locked DB instead of failing.
-- FIX: reverse DNS for neighbors is now parallel (was serial, up to 0.6s each).
-- NEW: audit prints its findings; [9] view inventory/findings, [10] export
-  findings to JSON; dashboard sorts severities Critical -> Low.
-- NEW: network map cards show open ports from the latest scan.
-- NEW: scan flags a host that answered nothing (down or fully filtered).
-- NEW: CLI flags --map, --audit, --version for non-interactive use.
+1.4 changes (patch release over 1.3):
+- FIX: `arp -a` / `ip neigh` output is decoded with errors="replace"; a
+  localized Windows/macOS header with odd bytes used to raise an uncaught
+  UnicodeDecodeError and abort discovery.
+- FIX: an empty /proc/net/arp followed by a missing/failing `ip` command no
+  longer prints a misleading "could not read neighbor table" error; it is
+  treated as an empty table.
+- FIX: reverse DNS worker catches every exception (e.g. UnicodeError on
+  malformed PTR names) instead of dumping a thread traceback.
+- FIX: a scan that got no answer at all is now recorded as such; the network
+  map shows "no response" instead of the misleading "none found".
+- FIX: scan duration uses a monotonic clock (immune to clock changes).
+- FIX: malformed scan rows can no longer crash map generation.
+- FIX: a malformed reference URL (e.g. "http://[abc") is rejected cleanly.
+- FIX: --ip / --map / --audit are mutually exclusive (previously the extra
+  flags were silently ignored).
+- FIX: startup failures (unwritable folder, corrupt/locked DB) give a clear
+  message and exit code 1 instead of a traceback.
+- FIX: a failed map write no longer leaves a stale .tmp file behind.
 """
 
 from __future__ import annotations
@@ -62,7 +66,7 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 APP_NAME = "GREY AREA TEAM"
-VERSION = "1.3"
+VERSION = "1.4"
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -175,7 +179,8 @@ def init_database():
                 started_at TEXT NOT NULL,
                 duration_seconds REAL NOT NULL,
                 open_ports_json TEXT NOT NULL,
-                report_path TEXT
+                report_path TEXT,
+                no_response INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS vulnerabilities (
@@ -208,6 +213,17 @@ def init_database():
                 checked_at TEXT NOT NULL
             );
         """)
+
+        # Migration (1.4): databases created by older versions lack the
+        # scans.no_response column.
+        scan_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(scans)")
+        }
+        if "no_response" not in scan_columns:
+            db.execute(
+                "ALTER TABLE scans ADD COLUMN no_response "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
 
         # One-time migration: rename legacy source label from pre-rebrand 1.0.
         db.execute(
@@ -282,7 +298,7 @@ def safe_reverse_dns(ip_text, timeout=0.6):
     def _lookup():
         try:
             result[0] = socket.gethostbyaddr(ip_text)[0]
-        except (socket.herror, socket.gaierror, OSError):
+        except Exception:  # herror/gaierror/OSError, but also UnicodeError etc.
             result[0] = None
 
     thread = threading.Thread(target=_lookup, daemon=True)
@@ -297,7 +313,7 @@ def scan_ip(target_ip):
     print("Only common TCP ports are checked. This is not a full port scan.\n")
 
     started_dt = datetime.now(timezone.utc)
-    started = time.time()
+    started = time.monotonic()
     hostname = safe_reverse_dns(target_ip)
 
     ports = list(COMMON_PORTS.items())
@@ -328,7 +344,7 @@ def scan_ip(target_ip):
         else:
             print(f"[-] {port}/{service}: not open")
 
-    duration = round(time.time() - started, 3)
+    duration = round(time.monotonic() - started, 3)
     completed_dt = datetime.now(timezone.utc)
 
     # Every port undetermined: nothing answered (host down, or fully filtered).
@@ -376,11 +392,12 @@ def scan_ip(target_ip):
             db.execute(
                 """INSERT INTO scans
                    (target_ip, started_at, duration_seconds,
-                    open_ports_json, report_path)
-                   VALUES (?, ?, ?, ?, ?)""",
+                    open_ports_json, report_path, no_response)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
                 (target_ip, started_dt.isoformat(), duration,
                  json.dumps(open_ports),
-                 str(report_path) if report_path else None)
+                 str(report_path) if report_path else None,
+                 1 if no_response else 0)
             )
             db.execute(
                 """INSERT INTO devices (ip, mac, hostname, last_seen, source)
@@ -447,6 +464,7 @@ def parse_neighbor_lines(lines):
 def read_neighbor_output():
     """Return raw neighbor-table lines, or None if the table can't be read."""
     lines = []
+    proc_readable = False
 
     # Linux: prefer /proc/net/arp (no subprocess, kernel-backed).
     proc_arp = Path("/proc/net/arp")
@@ -454,6 +472,7 @@ def read_neighbor_output():
         try:
             content = proc_arp.read_text(encoding="utf-8", errors="replace")
             lines = content.splitlines()[1:]  # drop header row
+            proc_readable = True
         except OSError as exc:
             log_error("Reading /proc/net/arp", exc)
 
@@ -465,8 +484,12 @@ def read_neighbor_output():
             else ["ip", "neigh"]
         )
         try:
+            # errors="replace": localized/OEM-codepage output must never raise
+            # UnicodeDecodeError here.
             completed = subprocess.run(
-                command, capture_output=True, text=True, timeout=8, check=False
+                command, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=8, check=False
             )
             output = completed.stdout
             if completed.returncode != 0 and not output.strip():
@@ -475,6 +498,10 @@ def read_neighbor_output():
                 )
             lines = output.splitlines()
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            if proc_readable:
+                # The kernel table was readable and simply empty; the command
+                # fallback is best-effort, so treat this as "no neighbors".
+                return []
             log_error("Passive neighbor discovery", exc)
             print(f"[GAT-LANMAP] Could not read neighbor table: {exc}")
             return None
@@ -528,17 +555,19 @@ def latest_open_ports():
     summary = {}
     with closing(connect_db()) as db:
         rows = db.execute(
-            "SELECT target_ip, open_ports_json FROM scans WHERE id IN "
-            "(SELECT MAX(id) FROM scans GROUP BY target_ip)"
+            "SELECT target_ip, open_ports_json, no_response FROM scans "
+            "WHERE id IN (SELECT MAX(id) FROM scans GROUP BY target_ip)"
         ).fetchall()
     for row in rows:
+        if row["no_response"]:
+            summary[row["target_ip"]] = "no response (host down or filtered)"
+            continue
         try:
             ports = json.loads(row["open_ports_json"])
-        except (TypeError, ValueError):
-            continue
-        summary[row["target_ip"]] = (
-            ", ".join(f"{p['port']}/{p['service']}" for p in ports) or "none found"
-        )
+            text = ", ".join(f"{p['port']}/{p['service']}" for p in ports)
+        except (TypeError, ValueError, KeyError):
+            continue  # malformed row: skip it rather than crash map generation
+        summary[row["target_ip"]] = text or "none found"
     return summary
 
 
@@ -603,8 +632,15 @@ Cards show recorded devices; connections between them are not inferred. This is 
 </html>"""
 
     tmp_path = MAP_PATH.with_suffix(".tmp")
-    tmp_path.write_text(page, encoding="utf-8")
-    tmp_path.replace(MAP_PATH)
+    try:
+        tmp_path.write_text(page, encoding="utf-8")
+        tmp_path.replace(MAP_PATH)
+    except OSError:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
     log(f"[GAT-LANMAP] Map saved: {MAP_PATH}")
     return MAP_PATH
 
@@ -658,8 +694,12 @@ def add_vulnerability():
             print("CVE IDs look like CVE-2025-12345.")
             return
     if reference:
-        parsed = urlparse(reference)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        try:
+            parsed = urlparse(reference)
+        except ValueError:  # e.g. "http://[abc" (invalid IPv6 literal)
+            parsed = None
+        if (parsed is None or parsed.scheme not in ("http", "https")
+                or not parsed.netloc):
             print("Reference URL must be a valid http:// or https:// URL.")
             return
 
@@ -974,16 +1014,17 @@ def main_menu():
 
 def main():
     parser = argparse.ArgumentParser(description=f"{APP_NAME} {VERSION}")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--ip",
         type=validate_ipv4,
         help="Scan one IPv4 address, then update the passive network map."
     )
-    parser.add_argument(
+    mode.add_argument(
         "--map", action="store_true",
         help="Read the neighbor cache, rebuild the network map, and exit."
     )
-    parser.add_argument(
+    mode.add_argument(
         "--audit", action="store_true",
         help="Audit inventory against local vulnerability records and exit."
     )
@@ -992,7 +1033,13 @@ def main():
     )
     args = parser.parse_args()
 
-    setup()
+    try:
+        setup()
+    except (OSError, sqlite3.Error) as exc:
+        print(f"[FATAL] Could not initialise GAT folders/database: {exc}",
+              file=sys.stderr)
+        sys.exit(1)
+
     try:
         if args.ip:
             target = args.ip
