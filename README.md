@@ -29,3 +29,23 @@
 * **Human accountability:** All functionality is locally reviewed, tested, and run at the user's discretion. AI-assisted code is not treated as infallible—outputs from this tool are informational leads for manual verification, not proof of vulnerability or exploitability.
 * **Offline by design:** GAT does not call AI APIs, cloud services, or external telemetry at runtime. It is a standalone Python standard-library script.
 * **Ethical scope:** Use only on systems and networks you own or are explicitly authorized to assess.
+
+## Usage
+
+Requires **Python 3.13+** (standard library only; no `pip install` needed).
+
+```bash
+# Scan one authorized IPv4 target, then update the passive network map
+python Gat.py --ip 127.0.0.1
+
+# Read the OS neighbor cache, rebuild the network map, and exit
+python Gat.py --map
+
+# Audit saved inventory against local vulnerability records, then exit
+python Gat.py --audit
+
+# Print the version
+python Gat.py --version
+
+# Start the interactive menu
+python Gat.py
