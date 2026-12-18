@@ -1,4 +1,4 @@
-# GREY AREA TEAM (GAT) 1.3
+# GREY AREA TEAM (GAT) 1.4
 
 Single-file defensive network inventory and auditing toolkit built with the Python standard library only (Python 3.13+).
 
