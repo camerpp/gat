@@ -1,4 +1,4 @@
-# GREY AREA TEAM (GAT) 1.5
+# GREY AREA TEAM (GAT) 1.6
 
 Single-file defensive network inventory and auditing toolkit. Standard library only, offline by design.
 
@@ -13,6 +13,15 @@ GAT is an independent project. It is not affiliated with, endorsed by, or sponso
 - **GAT-VULNDB:** Local, manually maintained vulnerability records.
 - **Inventory correlation:** Exact product/version matches only (informational leads, not proof of exploitability).
 - **Dashboard & history:** Severity-sorted findings, scan history, JSON export, and rotating logs.
+
+## What's New in 1.6
+
+Minimal patch over 1.5 (0.1 bump; database schema, JSON keys, CLI flags, and project layout unchanged).
+
+### Fixes
+- **SQLite concurrency hardening:** `connect_db()` sets `PRAGMA busy_timeout=10000` and enables `PRAGMA journal_mode=WAL` (falling back to the default journal mode on `sqlite3.OperationalError` if unsupported by the filesystem) to reduce locking during simultaneous local reads/writes.
+- **Bounded reverse DNS threads:** `safe_reverse_dns()` limits concurrent in-flight daemon threads with a `threading.BoundedSemaphore(16)`, returning `None` immediately when exhausted so repeated DNS timeouts can't pile up threads indefinitely.
+- **Clearer `no_response` wording:** Scan warnings, the HTML map, dashboard, and scan history now explicitly state that all checked common ports were undetermined (filtered or offline) rather than implying the entire host failed to respond. The `no_response` DB column name and JSON key remain unchanged.
 
 ## What's New in 1.5
 
