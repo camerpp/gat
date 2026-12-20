@@ -188,9 +188,16 @@ def connect_db():
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout=10000")
     try:
-        connection.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.OperationalError:
-        pass  # fall back to default journal mode if WAL is unsupported
+        row = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+        mode = str(row[0]).lower() if row and row[0] is not None else "unknown"
+        if mode != "wal":
+            scan_logger.warning(
+                "SQLite journal_mode remained %r (WAL not active)", mode
+            )
+    except sqlite3.OperationalError as exc:
+        scan_logger.warning(
+            "SQLite WAL mode unavailable (%s); using default journal mode", exc
+        )
     return connection
 
 
@@ -1138,4 +1145,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
