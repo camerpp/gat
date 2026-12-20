@@ -19,7 +19,7 @@ GAT is an independent project. It is not affiliated with, endorsed by, or sponso
 Minimal patch over 1.5 (0.1 bump; database schema, JSON keys, CLI flags, and project layout unchanged).
 
 ### Fixes
-- **SQLite concurrency hardening:** `connect_db()` sets `PRAGMA busy_timeout=10000` and enables `PRAGMA journal_mode=WAL` (falling back to the default journal mode on `sqlite3.OperationalError` if unsupported by the filesystem) to reduce locking during simultaneous local reads/writes.
+- **SQLite concurrency hardening:** `connect_db()` sets `PRAGMA busy_timeout=10000` and enables `PRAGMA journal_mode=WAL`, verifying the actual returned journal mode and logging a warning to `logs/scan.log` if WAL isn't active or raises `sqlite3.OperationalError`.
 - **Bounded reverse DNS threads:** `safe_reverse_dns()` limits concurrent in-flight daemon threads with a `threading.BoundedSemaphore(16)`, returning `None` immediately when exhausted so repeated DNS timeouts can't pile up threads indefinitely.
 - **Clearer `no_response` wording:** Scan warnings, the HTML map, dashboard, and scan history now explicitly state that all checked common ports were undetermined (filtered or offline) rather than implying the entire host failed to respond. The `no_response` DB column name and JSON key remain unchanged.
 
@@ -87,4 +87,5 @@ python Gat.py --version
 
 # Start the interactive menu
 python Gat.py
+
 
