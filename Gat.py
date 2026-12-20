@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GREY AREA TEAM (GAT) 1.5
+GREY AREA TEAM (GAT) 1.6
 Single-file defensive network inventory and auditing toolkit.
 
 Features:
@@ -16,6 +16,17 @@ Standard library only. Python 3.13 compatible.
 GAT is an independent project. It is not affiliated with, endorsed by, or
 sponsored by the Nmap Project or any other network-scanning vendor. GAT does
 not include, link to, or wrap any third-party scanning software.
+
+1.6 changes (patch over 1.5):
+- FIX: connect_db() enables PRAGMA busy_timeout=10000 and PRAGMA
+  journal_mode=WAL (with fallback on sqlite3.OperationalError) to reduce
+  locking during concurrent local reads/writes.
+- FIX: safe_reverse_dns() bounds concurrent in-flight daemon threads via
+  _DNS_SEMAPHORE = threading.BoundedSemaphore(16), returning None when
+  exhausted so repeated DNS timeouts cannot pile up threads indefinitely.
+- FIX: clarified no_response wording in scan output, network map, dashboard,
+  and scan history to state that all checked common ports were undetermined
+  (DB column name and JSON key remain unchanged).
 
 1.5 changes (bugfix patch over 1.4):
 - FIX: generate_map() uses a unique NamedTemporaryFile instead of a fixed
@@ -80,7 +91,7 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 APP_NAME = "GREY AREA TEAM"
-VERSION = "1.5"
+VERSION = "1.6"
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -111,6 +122,8 @@ SEVERITY_ORDER_SQL = (
     "CASE severity WHEN 'Critical' THEN 0 WHEN 'High' THEN 1 "
     "WHEN 'Medium' THEN 2 WHEN 'Low' THEN 3 ELSE 4 END"
 )
+
+_DNS_SEMAPHORE = threading.BoundedSemaphore(16)
 
 scan_logger = logging.getLogger("gat.scan")
 error_logger = logging.getLogger("gat.error")
@@ -173,6 +186,11 @@ def connect_db():
     # timeout: wait for a locked database instead of failing immediately.
     connection = sqlite3.connect(DB_PATH, timeout=10)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout=10000")
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass  # fall back to default journal mode if WAL is unsupported
     return connection
 
 
@@ -310,7 +328,10 @@ def scan_port(host, port, timeout=0.8):
 
 
 def safe_reverse_dns(ip_text, timeout=0.6):
-    """Reverse DNS with a hard wall-clock bound; the lookup runs in a daemon thread."""
+    """Reverse DNS with a hard wall-clock bound; bounded daemon threads."""
+    if not _DNS_SEMAPHORE.acquire(blocking=False):
+        return None
+
     result = [None]
 
     def _lookup():
@@ -318,9 +339,15 @@ def safe_reverse_dns(ip_text, timeout=0.6):
             result[0] = socket.gethostbyaddr(ip_text)[0]
         except Exception:  # herror/gaierror/OSError, but also UnicodeError etc.
             result[0] = None
+        finally:
+            _DNS_SEMAPHORE.release()
 
     thread = threading.Thread(target=_lookup, daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except RuntimeError:
+        _DNS_SEMAPHORE.release()
+        return None
     thread.join(timeout=timeout)
     return result[0] if not thread.is_alive() else None
 
@@ -369,8 +396,9 @@ def scan_ip(target_ip):
     no_response = len(uncertain_ports) == len(ports)
     if no_response:
         print(
-            "\n[!] No port gave a definite answer. The host may be offline, "
-            "unreachable, or behind a firewall that drops traffic."
+            "\n[!] No checked common port gave a definite answer "
+            "(all undetermined: host may be offline, unreachable, "
+            "or filtering traffic)."
         )
 
     report = {
@@ -580,7 +608,7 @@ def latest_open_ports():
         ).fetchall()
     for row in rows:
         if row["no_response"]:
-            summary[row["target_ip"]] = "no response (host down or filtered)"
+            summary[row["target_ip"]] = "all checked ports undetermined (filtered or offline)"
             continue
         try:
             ports = json.loads(row["open_ports_json"])
@@ -915,7 +943,7 @@ def show_dashboard():
     print("\nRecent scans:")
     if recent:
         for row in recent:
-            status = " | no response" if row["no_response"] else ""
+            status = " | all checked ports undetermined" if row["no_response"] else ""
             print(
                 f"  {row['target_ip']} | {row['started_at']} | "
                 f"{row['duration_seconds']} sec{status}"
@@ -936,7 +964,7 @@ def show_history():
         return
     for row in rows:
         report = row["report_path"] or "(not saved)"
-        status = "  [no response]" if row["no_response"] else ""
+        status = "  [all checked ports undetermined]" if row["no_response"] else ""
         print(
             f"#{row['id']}  {row['target_ip']}  {row['started_at']}  "
             f"{row['duration_seconds']} sec{status}\n    Report: {report}"
@@ -1110,3 +1138,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
