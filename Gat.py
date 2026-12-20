@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GREY AREA TEAM (GAT) 1.4
+GREY AREA TEAM (GAT) 1.5
 Single-file defensive network inventory and auditing toolkit.
 
 Features:
@@ -16,6 +16,19 @@ Standard library only. Python 3.13 compatible.
 GAT is an independent project. It is not affiliated with, endorsed by, or
 sponsored by the Nmap Project or any other network-scanning vendor. GAT does
 not include, link to, or wrap any third-party scanning software.
+
+1.5 changes (bugfix patch over 1.4):
+- FIX: generate_map() uses a unique NamedTemporaryFile instead of a fixed
+  .tmp path to prevent collisions when concurrent runs update the map.
+- FIX: scan and findings JSON filenames include microseconds to prevent
+  overwrites within the same second.
+- FIX: validate_ipv4() raises ValueError for general callers; argparse uses
+  a dedicated argparse_ipv4() adapter.
+- FIX: show_vulnerabilities() displays stored reference_url values;
+  show_history() and show_dashboard() surface scans marked no_response.
+- FIX: discover_neighbors() skips creating a ThreadPoolExecutor when no
+  neighbor entries were found.
+- FIX: parse_neighbor_lines() searches for MAC tokens after the matched IP.
 
 1.4 changes (patch release over 1.3):
 - FIX: `arp -a` / `ip neigh` output is decoded with errors="replace"; a
@@ -57,6 +70,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import urlparse
@@ -66,7 +80,7 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 APP_NAME = "GREY AREA TEAM"
-VERSION = "1.4"
+VERSION = "1.5"
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -256,15 +270,19 @@ def init_database():
 
 
 def validate_ipv4(value):
+    address = ipaddress.ip_address(value.strip())
+    if address.version != 4:
+        raise ValueError("Only IPv4 addresses are supported.")
+    if (address.is_unspecified or address.is_multicast
+            or address == ipaddress.IPv4Address("255.255.255.255")):
+        raise ValueError("Unspecified, multicast and broadcast addresses "
+                         "are not valid scan targets.")
+    return str(address)
+
+
+def argparse_ipv4(value):
     try:
-        address = ipaddress.ip_address(value.strip())
-        if address.version != 4:
-            raise ValueError("Only IPv4 addresses are supported.")
-        if (address.is_unspecified or address.is_multicast
-                or address == ipaddress.IPv4Address("255.255.255.255")):
-            raise ValueError("Unspecified, multicast and broadcast addresses "
-                             "are not valid scan targets.")
-        return str(address)
+        return validate_ipv4(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"Invalid IPv4 address: {exc}") from exc
 
@@ -373,7 +391,7 @@ def scan_ip(target_ip):
     safe_ip = target_ip.replace(".", "_")
     report_path = (
         REPORTS_DIR
-        / f"scan_{safe_ip}_{started_dt.strftime('%Y%m%d_%H%M%S')}.json"
+        / f"scan_{safe_ip}_{started_dt.strftime('%Y%m%d_%H%M%S_%f')}.json"
     )
     try:
         report_path.write_text(
@@ -447,7 +465,7 @@ def parse_neighbor_lines(lines):
         if "incomplete" in lower or "failed" in lower:
             continue
 
-        mac_match = _MAC_PATTERN.search(line)
+        mac_match = _MAC_PATTERN.search(line, pos=ip_match.end())
         if not mac_match:
             continue
         mac = ":".join(
@@ -517,8 +535,10 @@ def discover_neighbors():
     entries = parse_neighbor_lines(lines)
 
     # Reverse DNS in parallel; each lookup is already wall-clock bounded.
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(entries)))) as pool:
-        names = dict(zip(entries, pool.map(safe_reverse_dns, entries)))
+    names = {}
+    if entries:
+        with ThreadPoolExecutor(max_workers=min(16, len(entries))) as pool:
+            names = dict(zip(entries, pool.map(safe_reverse_dns, entries)))
 
     found = {
         ip: {"ip": ip, "mac": mac, "hostname": names.get(ip)}
@@ -631,15 +651,21 @@ Cards show recorded devices; connections between them are not inferred. This is 
 </body>
 </html>"""
 
-    tmp_path = MAP_PATH.with_suffix(".tmp")
+    tmp_path = None
     try:
-        tmp_path.write_text(page, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=MAP_PATH.parent,
+            prefix="network_map_", suffix=".tmp", delete=False
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(page)
         tmp_path.replace(MAP_PATH)
     except OSError:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
     log(f"[GAT-LANMAP] Map saved: {MAP_PATH}")
     return MAP_PATH
@@ -649,8 +675,8 @@ def run_ip_scan_workflow():
     target = input("IPv4 address to scan: ").strip()
     try:
         target = validate_ipv4(target)
-    except argparse.ArgumentTypeError as exc:
-        print(f"[ERROR] {exc}")
+    except ValueError as exc:
+        print(f"[ERROR] Invalid IPv4 address: {exc}")
         return
 
     confirm = input(
@@ -728,8 +754,8 @@ def add_inventory():
     ip_text = input("Device IPv4 address: ").strip()
     try:
         ip_text = validate_ipv4(ip_text)
-    except argparse.ArgumentTypeError as exc:
-        print(f"[ERROR] {exc}")
+    except ValueError as exc:
+        print(f"[ERROR] Invalid IPv4 address: {exc}")
         return
     product = clean(input("Installed product/software name: "))
     version = clean(input("Installed version: "))
@@ -831,7 +857,7 @@ def show_inventory():
 def export_findings():
     rows = fetch_findings()
     stamp = datetime.now(timezone.utc)
-    path = REPORTS_DIR / f"audit_{stamp.strftime('%Y%m%d_%H%M%S')}.json"
+    path = REPORTS_DIR / f"audit_{stamp.strftime('%Y%m%d_%H%M%S_%f')}.json"
     payload = {
         "tool": APP_NAME,
         "version": VERSION,
@@ -871,8 +897,8 @@ def show_dashboard():
             f"GROUP BY severity ORDER BY {SEVERITY_ORDER_SQL}"
         ).fetchall()
         recent = db.execute(
-            "SELECT target_ip, started_at, duration_seconds FROM scans "
-            "ORDER BY id DESC LIMIT 5"
+            "SELECT target_ip, started_at, duration_seconds, no_response "
+            "FROM scans ORDER BY id DESC LIMIT 5"
         ).fetchall()
 
     print("\n" + "=" * 48)
@@ -889,9 +915,10 @@ def show_dashboard():
     print("\nRecent scans:")
     if recent:
         for row in recent:
+            status = " | no response" if row["no_response"] else ""
             print(
                 f"  {row['target_ip']} | {row['started_at']} | "
-                f"{row['duration_seconds']} sec"
+                f"{row['duration_seconds']} sec{status}"
             )
     else:
         print("  No scans yet.")
@@ -900,8 +927,8 @@ def show_dashboard():
 def show_history():
     with closing(connect_db()) as db:
         rows = db.execute(
-            "SELECT id, target_ip, started_at, duration_seconds, report_path "
-            "FROM scans ORDER BY id DESC LIMIT 25"
+            "SELECT id, target_ip, started_at, duration_seconds, report_path, "
+            "no_response FROM scans ORDER BY id DESC LIMIT 25"
         ).fetchall()
     print("\n[GAT] Recent scan history")
     if not rows:
@@ -909,17 +936,18 @@ def show_history():
         return
     for row in rows:
         report = row["report_path"] or "(not saved)"
+        status = "  [no response]" if row["no_response"] else ""
         print(
             f"#{row['id']}  {row['target_ip']}  {row['started_at']}  "
-            f"{row['duration_seconds']} sec\n    Report: {report}"
+            f"{row['duration_seconds']} sec{status}\n    Report: {report}"
         )
 
 
 def show_vulnerabilities():
     with closing(connect_db()) as db:
         rows = db.execute(
-            "SELECT cve, product, affected_version, severity, summary "
-            "FROM vulnerabilities ORDER BY id DESC"
+            "SELECT cve, product, affected_version, severity, summary, "
+            "reference_url FROM vulnerabilities ORDER BY id DESC"
         ).fetchall()
     print("\n[GAT-VULNDB] Local vulnerability records")
     if not rows:
@@ -929,6 +957,8 @@ def show_vulnerabilities():
         print(f"\n{row['cve']} | {row['severity']}")
         print(f"  Product: {row['product']} {row['affected_version']}")
         print(f"  {row['summary']}")
+        if row["reference_url"]:
+            print(f"  Ref: {row['reference_url']}")
 
 
 def map_only():
@@ -1017,7 +1047,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--ip",
-        type=validate_ipv4,
+        type=argparse_ipv4,
         help="Scan one IPv4 address, then update the passive network map."
     )
     mode.add_argument(
