@@ -141,7 +141,7 @@ git clone https://github.com/camerpp/gat.git
 Open the project directory:
 
 ```bash
-cd Gat
+cd gat
 ```
 
 Run GAT:
