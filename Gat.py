@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """
-GREY AREA TEAM (GAT) 1.6
+GREY AREA TEAM (GAT) 1.7
 Single-file defensive network inventory and auditing toolkit.
 
 Features:
 - GAT-PORTCHECK: single IPv4 target, common TCP port checks, JSON reports
 - GAT-LANMAP: passive neighbor-table discovery and HTML network map
 - GAT-VULNDB: local manually maintained vulnerability records
+- GAT-ASSET: device names, owners and descriptions
+- GAT-SOFTWARE: installed software and versions
+- GAT-LIFECYCLE: outdated, end-of-life and stale software records
+- GAT-DUPLICATE: duplicate and conflicting inventory records
+- GAT-EXPORT: CSV, JSON and HTML inventory exports
+- GAT-TIMELINE: historical device changes
 - Inventory correlation: exact product/version matches only
 - Dashboard, scan history, findings view/export, rotating logs
 
@@ -16,6 +22,14 @@ Standard library only. Python 3.13 compatible.
 GAT is an independent project. It is not affiliated with, endorsed by, or
 sponsored by the Nmap Project or any other network-scanning vendor. GAT does
 not include, link to, or wrap any third-party scanning software.
+
+1.7 changes (upgrade over 1.6; existing menu numbers and options unchanged):
+- NEW: GAT-ASSET, GAT-SOFTWARE, GAT-LIFECYCLE, GAT-DUPLICATE, GAT-EXPORT,
+  GAT-TIMELINE (menu 11-16; --lifecycle, --duplicates, --export, --timeline).
+- SMARTER: undetermined ports get one slower retry; scans report port changes;
+  discovery warns when a device's MAC address changes.
+- RELIABILITY: database is backed up once before the 1.7 upgrade; JSON reports
+  are written atomically; audit no longer repeats identical findings.
 
 1.6 changes (patch over 1.5):
 - FIX: connect_db() enables PRAGMA busy_timeout=10000 and PRAGMA
@@ -67,9 +81,11 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
-from datetime import datetime, timezone
+import csv
+from datetime import date, datetime, timezone
 import errno
 import html
+import io
 import ipaddress
 import json
 import logging
@@ -91,7 +107,7 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 APP_NAME = "GREY AREA TEAM"
-VERSION = "1.6"
+VERSION = "1.7"
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -122,6 +138,8 @@ SEVERITY_ORDER_SQL = (
     "CASE severity WHEN 'Critical' THEN 0 WHEN 'High' THEN 1 "
     "WHEN 'Medium' THEN 2 WHEN 'Low' THEN 3 ELSE 4 END"
 )
+STALE_DAYS = 180
+RETRY_TIMEOUT = 2.5
 
 _DNS_SEMAPHORE = threading.BoundedSemaphore(16)
 
@@ -182,6 +200,35 @@ def norm(text):
     return clean(text).casefold()
 
 
+def product_key(text):
+    """Loose product match: ignores case, spaces, - _ and dots."""
+    return re.sub(r"[\s\-_.]+", "", norm(text))
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def write_atomic(path, text, encoding="utf-8"):
+    """Write via a unique temp file so a failure never leaves a partial file."""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding=encoding, newline="", dir=path.parent,
+            prefix=path.stem + "_", suffix=".tmp", delete=False
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(text)
+        tmp_path.replace(path)
+    except (OSError, UnicodeError):
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def connect_db():
     # timeout: wait for a locked database instead of failing immediately.
     connection = sqlite3.connect(DB_PATH, timeout=10)
@@ -201,7 +248,23 @@ def connect_db():
     return connection
 
 
+def backup_before_upgrade():
+    """Copy a pre-1.7 database once, before any migration touches it."""
+    backup_path = DATA_DIR / "gat_security_pre17.db"
+    if not DB_PATH.exists() or backup_path.exists():
+        return
+    with closing(connect_db()) as source:
+        tables = {row[0] for row in source.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "devices" not in tables or "timeline" in tables:
+            return
+        with closing(sqlite3.connect(backup_path)) as target:
+            source.backup(target)
+    scan_logger.info("Database backed up to %s", backup_path)
+
+
 def init_database():
+    backup_before_upgrade()
     with closing(connect_db()) as db, db:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS devices (
@@ -251,6 +314,29 @@ def init_database():
                 summary TEXT NOT NULL,
                 checked_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS assets (
+                ip TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                owner TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS lifecycle (
+                product TEXT PRIMARY KEY COLLATE NOCASE,
+                latest_version TEXT NOT NULL DEFAULT '',
+                eol_date TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS timeline (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                device_ip TEXT NOT NULL,
+                event TEXT NOT NULL,
+                detail TEXT NOT NULL
+            );
         """)
 
         # Migration (1.4): databases created by older versions lack the
@@ -293,6 +379,75 @@ def init_database():
                                affected_version COLLATE NOCASE);
         """)
 
+        # GAT-TIMELINE: triggers record changes from every write path.
+        db.executescript("""
+            CREATE TRIGGER IF NOT EXISTS tl_device_add AFTER INSERT ON devices
+            BEGIN
+              INSERT INTO timeline (device_ip, event, detail)
+              VALUES (NEW.ip, 'device first seen', COALESCE(NEW.mac, NEW.source));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tl_mac AFTER UPDATE OF mac ON devices
+            WHEN OLD.mac IS NOT NEW.mac
+            BEGIN
+              INSERT INTO timeline (device_ip, event, detail)
+              VALUES (NEW.ip,
+                CASE WHEN OLD.mac IS NULL THEN 'MAC recorded' ELSE 'MAC changed' END,
+                COALESCE(OLD.mac || ' -> ', '') || COALESCE(NEW.mac, 'none'));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tl_host AFTER UPDATE OF hostname ON devices
+            WHEN OLD.hostname IS NOT NEW.hostname
+            BEGIN
+              INSERT INTO timeline (device_ip, event, detail)
+              VALUES (NEW.ip, 'hostname changed',
+                COALESCE(OLD.hostname, 'none') || ' -> ' || COALESCE(NEW.hostname, 'none'));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tl_sw_add AFTER INSERT ON inventory
+            BEGIN
+              INSERT INTO timeline (device_ip, event, detail)
+              VALUES (NEW.device_ip, 'software added', NEW.product || ' ' || NEW.version);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tl_sw_change AFTER UPDATE OF version ON inventory
+            WHEN OLD.version IS NOT NEW.version
+            BEGIN
+              INSERT INTO timeline (device_ip, event, detail)
+              VALUES (NEW.device_ip, 'software version changed',
+                NEW.product || ' ' || OLD.version || ' -> ' || NEW.version);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tl_sw_del AFTER DELETE ON inventory
+            BEGIN
+              INSERT INTO timeline (device_ip, event, detail)
+              VALUES (OLD.device_ip, 'software removed', OLD.product || ' ' || OLD.version);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tl_asset_add AFTER INSERT ON assets
+            BEGIN
+              INSERT INTO timeline (device_ip, event, detail)
+              VALUES (NEW.ip, 'asset added',
+                'name=' || NEW.name || '; owner=' || NEW.owner);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tl_asset_change AFTER UPDATE ON assets
+            WHEN OLD.name IS NOT NEW.name OR OLD.owner IS NOT NEW.owner
+              OR OLD.description IS NOT NEW.description
+            BEGIN
+              INSERT INTO timeline (device_ip, event, detail)
+              VALUES (NEW.ip, 'asset changed',
+                'name=' || OLD.name || ' -> ' || NEW.name ||
+                '; owner=' || OLD.owner || ' -> ' || NEW.owner);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tl_asset_del AFTER DELETE ON assets
+            BEGIN
+              INSERT INTO timeline (device_ip, event, detail)
+              VALUES (OLD.ip, 'asset removed', 'name=' || OLD.name);
+            END;
+        """)
+
 
 def validate_ipv4(value):
     address = ipaddress.ip_address(value.strip())
@@ -314,9 +469,10 @@ def argparse_ipv4(value):
 
 def scan_port(host, port, timeout=0.8):
     """Return True (open), False (closed/refused), or None (filtered/undetermined)."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
+    sock = None
     try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
         err = sock.connect_ex((host, port))
     except TimeoutError:
         # A timeout is a normal result for a filtered port, not an error.
@@ -325,7 +481,8 @@ def scan_port(host, port, timeout=0.8):
         log_error(f"Port check {host}:{port}", exc)
         return None
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
 
     if err == 0:
         return True
@@ -359,6 +516,33 @@ def safe_reverse_dns(ip_text, timeout=0.6):
     return result[0] if not thread.is_alive() else None
 
 
+def check_ports(target_ip, ports, timeout):
+    """Check several ports in parallel; return {port: True/False/None}."""
+    results = {}
+    if not ports:
+        return results
+    with ThreadPoolExecutor(max_workers=min(16, len(ports))) as pool:
+        futures = {
+            pool.submit(scan_port, target_ip, port, timeout): port
+            for port in ports
+        }
+        for fut in as_completed(futures):
+            port = futures[fut]
+            try:
+                results[port] = fut.result()
+            except Exception as exc:
+                log_error(f"Port check {target_ip}:{port}", exc)
+                results[port] = None
+    return results
+
+
+def port_labels(ports_json):
+    try:
+        return {f"{p['port']}/{p['service']}" for p in json.loads(ports_json)}
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
 def scan_ip(target_ip):
     target_ip = validate_ipv4(target_ip)
     print(f"\n[GAT-PORTCHECK] Scanning {target_ip}")
@@ -369,19 +553,10 @@ def scan_ip(target_ip):
     hostname = safe_reverse_dns(target_ip)
 
     ports = list(COMMON_PORTS.items())
-    results = {}
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(ports)))) as pool:
-        futures = {
-            pool.submit(scan_port, target_ip, port): port
-            for port, _service in ports
-        }
-        for fut in as_completed(futures):
-            port = futures[fut]
-            try:
-                results[port] = fut.result()
-            except Exception as exc:
-                log_error(f"Port check {target_ip}:{port}", exc)
-                results[port] = None
+    results = check_ports(target_ip, list(COMMON_PORTS), 0.8)
+    # One slower second look at anything undetermined (slow hosts and links).
+    retry = [port for port, result in results.items() if result is None]
+    results.update(check_ports(target_ip, retry, RETRY_TIMEOUT))
 
     open_ports = []
     uncertain_ports = []
@@ -429,12 +604,9 @@ def scan_ip(target_ip):
         / f"scan_{safe_ip}_{started_dt.strftime('%Y%m%d_%H%M%S_%f')}.json"
     )
     try:
-        report_path.write_text(
-            json.dumps(report, indent=4, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        write_atomic(report_path, json.dumps(report, indent=4, ensure_ascii=False))
         log(f"[REPORT] Saved: {report_path}")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         log_error("Saving scan report", exc)
         report_path = None
 
@@ -442,6 +614,10 @@ def scan_ip(target_ip):
     # written, and don't let a database error abort the workflow.
     try:
         with closing(connect_db()) as db, db:
+            previous = db.execute(
+                "SELECT open_ports_json FROM scans WHERE target_ip=? "
+                "AND no_response=0 ORDER BY id DESC LIMIT 1", (target_ip,)
+            ).fetchone()
             db.execute(
                 """INSERT INTO scans
                    (target_ip, started_at, duration_seconds,
@@ -461,6 +637,21 @@ def scan_ip(target_ip):
                      source='GAT-PORTCHECK'""",
                 (target_ip, hostname, completed_dt.isoformat())
             )
+            before = port_labels(previous["open_ports_json"]) if previous else None
+            if before is not None and not no_response:
+                now_open = port_labels(json.dumps(open_ports))
+                changes = []
+                if now_open - before:
+                    changes.append("newly open: " + ", ".join(sorted(now_open - before)))
+                if before - now_open:
+                    changes.append("no longer seen open: "
+                                   + ", ".join(sorted(before - now_open)))
+                if changes:
+                    detail = "; ".join(changes)
+                    db.execute(
+                        "INSERT INTO timeline (device_ip, event, detail) "
+                        "VALUES (?, 'ports changed', ?)", (target_ip, detail))
+                    log(f"[CHANGE] {target_ip} {detail}")
     except sqlite3.Error as exc:
         log_error("Recording scan in database", exc)
 
@@ -580,9 +771,11 @@ def discover_neighbors():
         for ip, mac in entries.items()
     }
 
-    now = datetime.now(timezone.utc).isoformat()
+    now = utc_now()
     try:
         with closing(connect_db()) as db, db:
+            last_id = db.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM timeline").fetchone()[0]
             for device in found.values():
                 db.execute(
                     """INSERT INTO devices (ip, mac, hostname, last_seen, source)
@@ -598,6 +791,12 @@ def discover_neighbors():
                          END""",
                     (device["ip"], device["mac"], device["hostname"], now)
                 )
+            for row in db.execute(
+                "SELECT device_ip, detail FROM timeline "
+                "WHERE id > ? AND event='MAC changed'", (last_id,)
+            ):
+                log(f"[WARNING] MAC changed for {row['device_ip']}: {row['detail']} "
+                    "(new hardware, DHCP reuse, or possible ARP spoofing)", "warning")
     except sqlite3.Error as exc:
         log_error("Saving neighbor devices", exc)
 
@@ -631,6 +830,7 @@ def generate_map():
         rows = db.execute(
             "SELECT ip, mac, hostname, last_seen, source FROM devices"
         ).fetchall()
+        assets = {r["ip"]: r for r in db.execute("SELECT * FROM assets")}
     port_summary = latest_open_ports()
 
     def _sort_key(row):
@@ -640,17 +840,20 @@ def generate_map():
             return (1, 0, row["ip"])
 
     devices = sorted(rows, key=_sort_key)
-    generated_at = datetime.now(timezone.utc).isoformat()
+    generated_at = utc_now()
 
     cards = []
     for device in devices:
-        name = device["hostname"] or device["ip"]
+        asset = assets.get(device["ip"])
+        name = (asset and asset["name"]) or device["hostname"] or device["ip"]
         details = [
             f"IP: {device['ip']}",
             f"MAC: {device['mac'] or 'Not available'}",
             f"Source: {device['source']}",
             f"Last seen: {device['last_seen']}",
         ]
+        if asset and asset["owner"]:
+            details.append(f"Owner: {asset['owner']}")
         if device["ip"] in port_summary:
             details.append(f"Open ports (last scan): {port_summary[device['ip']]}")
         cards.append(
@@ -686,22 +889,10 @@ Cards show recorded devices; connections between them are not inferred. This is 
 </body>
 </html>"""
 
-    tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=MAP_PATH.parent,
-            prefix="network_map_", suffix=".tmp", delete=False
-        ) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            tmp_file.write(page)
-        tmp_path.replace(MAP_PATH)
-    except OSError:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
+        write_atomic(MAP_PATH, page)
+    except UnicodeError as exc:
+        raise OSError(f"Map text could not be encoded: {exc}") from exc
     log(f"[GAT-LANMAP] Map saved: {MAP_PATH}")
     return MAP_PATH
 
@@ -772,7 +963,7 @@ def add_vulnerability():
                VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT DO NOTHING""",
             (cve, product, version, severity, summary, reference or None,
-             datetime.now(timezone.utc).isoformat())
+             utc_now())
         )
         added = cursor.rowcount > 0
 
@@ -803,7 +994,7 @@ def add_inventory():
             """INSERT INTO inventory (device_ip, product, version, added_at)
                VALUES (?, ?, ?, ?)
                ON CONFLICT DO NOTHING""",
-            (ip_text, product, version, datetime.now(timezone.utc).isoformat())
+            (ip_text, product, version, utc_now())
         )
         added = cursor.rowcount > 0
 
@@ -830,11 +1021,16 @@ def audit_inventory():
             key = (norm(vuln["product"]), norm(vuln["affected_version"]))
             vuln_index.setdefault(key, []).append(vuln)
 
-        checked_at = datetime.now(timezone.utc).isoformat()
+        checked_at = utc_now()
         count = 0
+        seen = set()
         for item in inventory:
             key = (norm(item["product"]), norm(item["version"]))
             for vuln in vuln_index.get(key, ()):
+                identity = (item["device_ip"], norm(vuln["cve"]), key)
+                if identity in seen:
+                    continue
+                seen.add(identity)
                 db.execute(
                     """INSERT INTO findings
                        (device_ip, cve, product, installed_version,
@@ -902,10 +1098,8 @@ def export_findings():
         "note": "Exact product/version matches are leads, not proof of exploitability.",
     }
     try:
-        path.write_text(
-            json.dumps(payload, indent=4, ensure_ascii=False), encoding="utf-8"
-        )
-    except OSError as exc:
+        write_atomic(path, json.dumps(payload, indent=4, ensure_ascii=False))
+    except (OSError, UnicodeError) as exc:
         log_error("Exporting findings", exc)
         print(f"[ERROR] Could not write report: {exc}")
         return None
@@ -926,6 +1120,10 @@ def show_dashboard():
                 "SELECT COUNT(*) FROM findings").fetchone()[0],
             "Recorded IP scans": db.execute(
                 "SELECT COUNT(*) FROM scans").fetchone()[0],
+            "Asset records": db.execute(
+                "SELECT COUNT(*) FROM assets").fetchone()[0],
+            "Timeline events": db.execute(
+                "SELECT COUNT(*) FROM timeline").fetchone()[0],
         }
         severity = db.execute(
             "SELECT severity, COUNT(*) AS total FROM findings "
@@ -1008,6 +1206,356 @@ def map_only():
         return None
 
 
+# ---------------------------------------------------------------- GAT-ASSET
+
+def prompt_ip():
+    try:
+        return validate_ipv4(input("Device IPv4 address: "))
+    except ValueError as exc:
+        print(f"[ERROR] Invalid IPv4 address: {exc}")
+        return None
+
+
+def asset_menu():
+    print("\n[GAT-ASSET] [1] List  [2] Add/update  [3] Remove")
+    choice = input("ASSET> ").strip()
+    if choice == "1":
+        with closing(connect_db()) as db:
+            rows = db.execute("SELECT * FROM assets ORDER BY ip").fetchall()
+        if not rows:
+            print("No asset records yet.")
+        for row in rows:
+            print(f"  {row['ip']:<15} {row['name'] or '-'} | "
+                  f"owner: {row['owner'] or '-'} | {row['description'] or '-'}")
+    elif choice in ("2", "3"):
+        ip_text = prompt_ip()
+        if not ip_text:
+            return
+        with closing(connect_db()) as db:
+            old = db.execute("SELECT * FROM assets WHERE ip=?", (ip_text,)).fetchone()
+        if choice == "3":
+            if not old:
+                print("No asset record for that address.")
+            elif input("Remove this asset record? (y/N): ").strip().lower() == "y":
+                with closing(connect_db()) as db, db:
+                    db.execute("DELETE FROM assets WHERE ip=?", (ip_text,))
+                log(f"[GAT-ASSET] Removed {ip_text}.")
+            return
+        print("Leave blank to keep the current value; enter - to clear it.")
+        values = []
+        for field in ("name", "owner", "description"):
+            current = old[field] if old else ""
+            entered = clean(input(f"{field.title()} [{current}]: "))
+            values.append("" if entered == "-" else entered or current)
+        with closing(connect_db()) as db, db:
+            db.execute(
+                """INSERT INTO assets (ip, name, owner, description, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(ip) DO UPDATE SET name=excluded.name,
+                     owner=excluded.owner, description=excluded.description,
+                     updated_at=excluded.updated_at""",
+                (ip_text, *values, utc_now()))
+        log(f"[GAT-ASSET] Saved {ip_text}.")
+    else:
+        print("Unknown choice.")
+
+
+# ------------------------------------------------------------- GAT-SOFTWARE
+
+def list_software(search=""):
+    with closing(connect_db()) as db:
+        rows = db.execute(
+            "SELECT * FROM inventory ORDER BY device_ip, product").fetchall()
+    needle = norm(search)
+    rows = [r for r in rows
+            if needle in norm(r["product"]) or needle == r["device_ip"]]
+    if not rows:
+        print("No matching software records.")
+    for row in rows:
+        print(f"  #{row['id']:<4} {row['device_ip']:<15} {row['product']} "
+              f"{row['version']}  (confirmed {row['added_at'][:10]})")
+
+
+def software_menu():
+    print("\n[GAT-SOFTWARE] [1] List/search  [2] Add  "
+          "[3] Update/confirm version  [4] Remove")
+    choice = input("SOFTWARE> ").strip()
+    if choice == "1":
+        list_software(input("Product text or IP (blank for all): "))
+    elif choice == "2":
+        add_inventory()
+    elif choice in ("3", "4"):
+        list_software()
+        record = input("Record number: ").strip().lstrip("#")
+        if not re.fullmatch(r"\d{1,12}", record):
+            print("Enter a record number.")
+            return
+        with closing(connect_db()) as db:
+            row = db.execute("SELECT * FROM inventory WHERE id=?",
+                             (int(record),)).fetchone()
+        if not row:
+            print("No such record.")
+            return
+        if choice == "4":
+            prompt = f"Remove {row['product']} {row['version']}? (y/N): "
+            if input(prompt).strip().lower() != "y":
+                return
+            with closing(connect_db()) as db, db:
+                db.execute("DELETE FROM inventory WHERE id=?", (row["id"],))
+            log(f"[GAT-SOFTWARE] Removed record #{row['id']}. Re-run the audit.")
+            return
+        version = clean(input(
+            f"New version (blank confirms {row['version']}): ")) or row["version"]
+        try:
+            with closing(connect_db()) as db, db:
+                db.execute("UPDATE inventory SET version=?, added_at=? WHERE id=?",
+                           (version, utc_now(), row["id"]))
+        except sqlite3.IntegrityError:
+            print("That device already has this product and version.")
+            return
+        log(f"[GAT-SOFTWARE] Updated record #{row['id']}. Re-run the audit.")
+    else:
+        print("Unknown choice.")
+
+
+# ------------------------------------------------------------ GAT-LIFECYCLE
+
+def version_key(version):
+    """Numeric tuple for plain dotted versions; None if not safely comparable."""
+    match = re.fullmatch(r"v?(\d+(?:\.\d+)*)", norm(version))
+    if not match:
+        return None
+    parts = [int(p) for p in match.group(1).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def lifecycle_report():
+    with closing(connect_db()) as db:
+        items = db.execute(
+            "SELECT * FROM inventory ORDER BY device_ip, product").fetchall()
+        rules = {product_key(r["product"]): r for r in db.execute("SELECT * FROM lifecycle")}
+
+    highest = {}
+    for item in items:
+        key = version_key(item["version"])
+        name = product_key(item["product"])
+        if key and (name not in highest or key > highest[name][0]):
+            highest[name] = (key, item["version"])
+
+    print("\n[GAT-LIFECYCLE] Software review")
+    if not items:
+        print("No inventory entries yet.")
+        return
+    today = date.today().isoformat()
+    now = datetime.now(timezone.utc)
+    for item in items:
+        name = product_key(item["product"])
+        rule = rules.get(name)
+        current = version_key(item["version"])
+        latest = version_key(rule["latest_version"]) if rule else None
+        notes = []
+        if rule and rule["eol_date"] and rule["eol_date"] <= today:
+            notes.append(f"END OF LIFE since {rule['eol_date']}")
+        if current and latest:
+            if current < latest:
+                notes.append(f"OUTDATED (latest recorded {rule['latest_version']})")
+            elif not notes:
+                notes.append("current per local rule")
+        elif current and name in highest and current < highest[name][0]:
+            notes.append(f"BEHIND other devices ({highest[name][1]})")
+        if not notes:
+            notes.append("UNKNOWN (no rule, or version not comparable)")
+        try:
+            age = (now - datetime.fromisoformat(item["added_at"])).days
+            if age > STALE_DAYS:
+                notes.append(f"STALE record ({age} days unconfirmed)")
+        except (TypeError, ValueError):
+            notes.append("record date unreadable")
+        print(f"  {item['device_ip']:<15} {item['product']} {item['version']}: "
+              + "; ".join(notes))
+
+
+def lifecycle_menu():
+    print("\n[GAT-LIFECYCLE] [1] Review  [2] Set product rule")
+    choice = input("LIFECYCLE> ").strip()
+    if choice == "1":
+        lifecycle_report()
+    elif choice == "2":
+        product = clean(input("Exact product name: "))
+        latest = clean(input("Latest version (optional, e.g. 9.9.1): "))
+        eol = input("End-of-life date YYYY-MM-DD (optional): ").strip()
+        if not product or not (latest or eol):
+            print("Give a product and at least one of version or date.")
+            return
+        if latest and not version_key(latest):
+            print("Latest version must be numbers separated by dots.")
+            return
+        if eol:
+            try:
+                eol = datetime.strptime(eol, "%Y-%m-%d").date().isoformat()
+            except ValueError:
+                print("Invalid date.")
+                return
+        with closing(connect_db()) as db, db:
+            db.execute(
+                "INSERT OR REPLACE INTO lifecycle VALUES (?, ?, ?, ?)",
+                (product, latest, eol, utc_now()))
+        log(f"[GAT-LIFECYCLE] Rule saved for {product}.")
+    else:
+        print("Unknown choice.")
+
+
+# ------------------------------------------------------------ GAT-DUPLICATE
+
+def find_duplicates():
+    """Report likely duplicates and conflicts. Never deletes anything."""
+    with closing(connect_db()) as db:
+        items = db.execute("SELECT * FROM inventory ORDER BY id").fetchall()
+        devices = db.execute("SELECT * FROM devices").fetchall()
+
+    software = {}
+    for item in items:
+        product = product_key(item["product"])
+        software.setdefault((item["device_ip"], product), []).append(item)
+
+    results = []
+    for (ip_text, _), rows in software.items():
+        if len(rows) < 2:
+            continue
+        versions = {version_key(r["version"]) or norm(r["version"]) for r in rows}
+        kind = "Likely duplicate" if len(versions) == 1 else "Version conflict/multiple"
+        listing = ", ".join(
+            f"#{r['id']} {r['product']} {r['version']}" for r in rows)
+        results.append(f"{kind} on {ip_text}: {listing}")
+
+    for column, label in (("mac", "MAC"), ("hostname", "hostname")):
+        groups = {}
+        for device in devices:
+            if device[column]:
+                groups.setdefault(norm(device[column]), []).append(device["ip"])
+        for value, ips in groups.items():
+            if len(ips) > 1:
+                results.append(f"Shared {label} {value}: {', '.join(sorted(ips))}")
+
+    print("\n[GAT-DUPLICATE] Review")
+    for line in results:
+        print(f"  {line}")
+    if not results:
+        print("  No duplicates or conflicts found.")
+    else:
+        print("Verify before removing anything (menu 12, option 4).")
+    return results
+
+
+# --------------------------------------------------------------- GAT-EXPORT
+
+EXPORT_FIELDS = ("ip", "asset_name", "owner", "description", "hostname",
+                 "mac", "last_seen", "product", "version")
+
+
+def inventory_rows():
+    """One row per software record, plus devices/assets without software."""
+    with closing(connect_db()) as db:
+        rows = db.execute("""
+            WITH ips AS (
+                SELECT ip FROM devices UNION SELECT ip FROM assets
+                UNION SELECT device_ip FROM inventory
+            )
+            SELECT ips.ip AS ip, a.name AS asset_name, a.owner, a.description,
+                   d.hostname, d.mac, d.last_seen, i.product, i.version
+            FROM ips
+            LEFT JOIN devices d ON d.ip = ips.ip
+            LEFT JOIN assets a ON a.ip = ips.ip
+            LEFT JOIN inventory i ON i.device_ip = ips.ip
+            ORDER BY ips.ip, i.product
+        """).fetchall()
+    return [{f: row[f] or "" for f in EXPORT_FIELDS} for row in rows]
+
+
+def csv_safe(value):
+    """Stop spreadsheets from running a cell as a formula."""
+    return "'" + value if value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
+
+
+def export_inventory(kind):
+    rows = inventory_rows()
+    stamp = datetime.now(timezone.utc)
+    path = REPORTS_DIR / f"inventory_{stamp.strftime('%Y%m%d_%H%M%S_%f')}.{kind}"
+    encoding = "utf-8"
+    if kind == "csv":
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=EXPORT_FIELDS)
+        writer.writeheader()
+        writer.writerows({k: csv_safe(v) for k, v in r.items()} for r in rows)
+        text, encoding = buffer.getvalue(), "utf-8-sig"
+    elif kind == "json":
+        text = json.dumps(
+            {"tool": APP_NAME, "version": VERSION,
+             "generated_at_utc": stamp.isoformat(), "records": rows},
+            indent=4, ensure_ascii=False)
+    else:
+        head = "".join(f"<th>{html.escape(f)}</th>" for f in EXPORT_FIELDS)
+        body = "".join(
+            "<tr>" + "".join(f"<td>{html.escape(r[f])}</td>" for f in EXPORT_FIELDS)
+            + "</tr>" for r in rows)
+        text = (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            "<title>GAT Inventory</title><style>body{font-family:Arial,sans-serif}"
+            "table{border-collapse:collapse}td,th{border:1px solid #999;"
+            "padding:6px;text-align:left}</style></head><body>"
+            f"<h1>GAT Inventory</h1><p>Generated: {stamp.isoformat()}</p>"
+            f"<table><tr>{head}</tr>{body}</table></body></html>")
+    try:
+        write_atomic(path, text, encoding)
+    except (OSError, UnicodeError) as exc:
+        log_error("Exporting inventory", exc)
+        print(f"[ERROR] Could not write export: {exc}")
+        return None
+    log(f"[GAT-EXPORT] {len(rows)} row(s) saved: {path}")
+    return path
+
+
+def export_menu():
+    kind = input("\n[GAT-EXPORT] Format (csv/json/html/all): ").strip().lower()
+    if kind not in ("csv", "json", "html", "all"):
+        print("Unknown format.")
+        return
+    for item in (("csv", "json", "html") if kind == "all" else (kind,)):
+        export_inventory(item)
+
+
+# ------------------------------------------------------------- GAT-TIMELINE
+
+def show_timeline(ip_text=None, limit=50):
+    query = "SELECT * FROM timeline"
+    params = []
+    if ip_text:
+        query += " WHERE device_ip=?"
+        params.append(ip_text)
+    with closing(connect_db()) as db:
+        rows = db.execute(query + " ORDER BY id DESC LIMIT ?",
+                          (*params, limit)).fetchall()
+    print("\n[GAT-TIMELINE] Device changes (newest first, UTC)")
+    if not rows:
+        print("No changes recorded yet (history starts with 1.7).")
+    for row in rows:
+        print(f"  {row['at'][:19]}  {row['device_ip']:<15} "
+              f"{row['event']}: {row['detail']}")
+
+
+def timeline_menu():
+    text = input("Device IPv4 address (blank for all): ").strip()
+    if text:
+        try:
+            text = validate_ipv4(text)
+        except ValueError as exc:
+            print(f"[ERROR] Invalid IPv4 address: {exc}")
+            return
+    show_timeline(text or None)
+
+
 def main_menu():
     while True:
         try:
@@ -1025,6 +1573,12 @@ def main_menu():
 [8]  View local vulnerability records
 [9]  View inventory and findings
 [10] Export findings to JSON
+[11] GAT-ASSET      (names, owners, descriptions)
+[12] GAT-SOFTWARE   (installed software and versions)
+[13] GAT-LIFECYCLE  (outdated software)
+[14] GAT-DUPLICATE  (duplicate records)
+[15] GAT-EXPORT     (CSV / JSON / HTML)
+[16] GAT-TIMELINE   (device history)
 [0]  Exit
 """)
             choice = input("GAT> ").strip().lower()
@@ -1056,11 +1610,23 @@ def main_menu():
                 path = export_findings()
                 if path:
                     print(f"Findings exported to: {path}")
+            elif choice == "11":
+                asset_menu()
+            elif choice == "12":
+                software_menu()
+            elif choice == "13":
+                lifecycle_menu()
+            elif choice == "14":
+                find_duplicates()
+            elif choice == "15":
+                export_menu()
+            elif choice == "16":
+                timeline_menu()
             elif choice in ("0", "q", "quit", "exit"):
                 print("GAT shutting down. Stay on the defensive side.")
                 break
             else:
-                print("Choose a number from 0 to 10.")
+                print("Choose a number from 0 to 16.")
         except KeyboardInterrupt:
             print("\nOperation cancelled.")
         except EOFError:
@@ -1093,6 +1659,14 @@ def main():
         "--audit", action="store_true",
         help="Audit inventory against local vulnerability records and exit."
     )
+    mode.add_argument("--lifecycle", action="store_true",
+                      help="Review outdated software records and exit.")
+    mode.add_argument("--duplicates", action="store_true",
+                      help="Report duplicate records and exit.")
+    mode.add_argument("--export", choices=("csv", "json", "html"),
+                      help="Export the inventory and exit.")
+    mode.add_argument("--timeline", action="store_true",
+                      help="Show recent device changes and exit.")
     parser.add_argument(
         "--version", action="version", version=f"{APP_NAME} {VERSION}"
     )
@@ -1135,6 +1709,23 @@ def main():
         if args.audit:
             audit_inventory()
             show_findings()
+            return
+
+        if args.lifecycle:
+            lifecycle_report()
+            return
+
+        if args.duplicates:
+            find_duplicates()
+            return
+
+        if args.export:
+            if export_inventory(args.export) is None:
+                sys.exit(1)
+            return
+
+        if args.timeline:
+            show_timeline()
             return
 
         main_menu()
