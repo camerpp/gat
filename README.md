@@ -78,7 +78,7 @@ Bugfix patch over 1.4 (0.1 version bump). Schema, CLI flags, and project layout 
 Scan one authorized IPv4 target:
 
 ```bash
-python gat.py --ip 127.0.0.1
+python Gat.py --ip 127.0.0.1
 ```
 
 Read the OS neighbor cache, rebuild the network map, and exit:
