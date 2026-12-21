@@ -1,121 +1,277 @@
 # GREY AREA TEAM (GAT) 1.7
 
-**Single-file defensive network inventory and auditing toolkit.** Standard library only, offline by design.
+**A single-file defensive network inventory and auditing toolkit.**
 
-> **Ethical Scope:** Use only on systems and networks you own or are explicitly authorized to assess.
+GAT is a Python-based toolkit for network inventory, passive device discovery, local vulnerability-record management, software tracking, and security auditing.
 
-GAT is an independent project. It is not affiliated with, endorsed by, or sponsored by the Nmap Project or any other network-scanning vendor. GAT does not include, link to, or wrap any third-party scanning software.
+It is designed to help organize and review information about systems and devices you own or are explicitly authorized to assess.
+
+- **Version:** 1.7
+- **Language:** Python
+- **Compatibility:** Python 3.13+
+- **Dependencies:** Python standard library only
+- **Architecture:** Single-file application
+- **Operation:** Offline by design
+
+---
 
 ## Features
 
-- **GAT-PORTCHECK:** Single IPv4 target, common TCP port checks, and JSON reports.
-- **GAT-LANMAP:** Passive OS neighbor-table discovery and HTML network map.
-- **GAT-VULNDB:** Local, manually maintained vulnerability records.
-- **Inventory correlation:** Exact product/version matches only. Results are informational leads, not proof of exploitability.
-- **Dashboard & history:** Severity-sorted findings, scan history, JSON export, and rotating logs.
+| Module | Description |
+|---|---|
+| GAT-PORTCHECK | Checks common TCP ports on a single IPv4 target. |
+| GAT-LANMAP | Passive neighbor-table discovery and HTML network map. |
+| GAT-VULNDB | Manages locally maintained vulnerability records. |
+| GAT-ASSET | Stores device names, owners, and descriptions. |
+| GAT-SOFTWARE | Tracks installed software and versions. |
+| GAT-LIFECYCLE | Tracks outdated, end-of-life, and stale software records. |
+| GAT-DUPLICATE | Detects duplicate and conflicting inventory records. |
+| GAT-EXPORT | Exports inventory to CSV, JSON, and HTML. |
+| GAT-TIMELINE | Displays historical device changes. |
 
-## What's New in 1.6
+Additional features:
 
-Minimal patch over 1.5 (0.1 version bump). Database schema, JSON keys, CLI flags, and project layout remain unchanged.
+- Security dashboard
+- Scan history
+- Findings view and JSON export
+- Local SQLite database
+- Rotating logs
+- JSON scan reports
+- Exact product/version inventory correlation
+- Atomic JSON report writing
+- Database backup before the 1.7 upgrade
 
-### Fixes
+---
 
-- **SQLite concurrency hardening:** `connect_db()` sets `PRAGMA busy_timeout=10000` and enables `PRAGMA journal_mode=WAL`. It verifies the returned journal mode and logs a warning to `logs/scan.log` if WAL is not active or raises `sqlite3.OperationalError`.
-- **Bounded reverse DNS threads:** `safe_reverse_dns()` limits concurrent in-flight daemon threads with a `threading.BoundedSemaphore(16)`. It returns `None` immediately when the limit is reached, preventing repeated DNS timeouts from accumulating threads indefinitely.
-- **Clearer `no_response` wording:** Scan warnings, the HTML map, dashboard, and scan history explicitly state that all checked common ports were undetermined (filtered or offline), rather than implying the entire host failed to respond. The `no_response` database column and JSON key remain unchanged.
+## What's new in 1.7
 
-## What's New in 1.5
+### New modules
 
-Bugfix patch over 1.4 (0.1 version bump). Schema, CLI flags, and project layout remain unchanged.
+GAT 1.7 introduces six additional modules:
 
-### Fixes
+- GAT-ASSET
+- GAT-SOFTWARE
+- GAT-LIFECYCLE
+- GAT-DUPLICATE
+- GAT-EXPORT
+- GAT-TIMELINE
 
-- **Collision-safe map writes:** `generate_map()` writes to a unique `tempfile.NamedTemporaryFile`, which is closed before replacing the destination. This prevents races between concurrent runs and cleans up after `OSError`.
-- **Unique report timestamps:** Scan and findings JSON report filenames include microseconds (`%Y%m%d_%H%M%S_%f`) to avoid overwrites within the same second.
-- **Decoupled IPv4 validation:** `validate_ipv4()` raises `ValueError` for general callers, with a dedicated `argparse_ipv4()` adapter for `--ip`.
-- **Surfaced stored fields:** `show_vulnerabilities()` displays stored `reference_url` values when present. `show_history()` and `show_dashboard()` also surface scans marked `no_response`.
-- **Empty neighbor guard:** `discover_neighbors()` skips creating a `ThreadPoolExecutor` when no neighbor entries are found.
-- **Tighter MAC matching:** `parse_neighbor_lines()` searches for MAC tokens starting after the matched IP (`pos=ip_match.end()`).
+These are available through menu options 11–16.
 
-## What's New in 1.4
+### Smarter detection
 
-### Fixes
+- Undetermined ports receive one slower retry.
+- Scans report detected port changes.
+- Network discovery warns when a device's MAC address changes.
 
-- **Encoding-safe discovery:** `arp -a` and `ip neigh` output is decoded with `errors="replace"`. Localized Windows/macOS headers with unusual bytes no longer raise an uncaught `UnicodeDecodeError` and abort discovery.
-- **Empty `/proc/net/arp` fallback:** An empty `/proc/net/arp` followed by a missing or failing `ip` command no longer prints a misleading neighbor-table error. It is treated as an empty table.
-- **Reverse DNS crash guard:** The reverse DNS worker catches exceptions, including `UnicodeError` on malformed PTR names, instead of producing a thread traceback.
-- **Accurate no-response tracking:** A scan that receives no answers is recorded as `no_response`. The network map displays "no response" instead of the misleading "none found".
-- **Monotonic scan timing:** Scan duration uses `time.monotonic()` so system clock changes cannot corrupt timing.
-- **Map crash guard:** Malformed scan rows can no longer crash map generation.
-- **Reference URL validation:** Malformed URLs (for example, `http://[abc`) are rejected cleanly.
-- **Exclusive CLI flags:** `--ip`, `--map`, and `--audit` are mutually exclusive instead of silently ignoring extra flags.
-- **Clean startup failures:** An unwritable folder or corrupt/locked database exits with a clear message and exit code `1` instead of a traceback.
-- **Temp-file cleanup:** A failed map write no longer leaves a stale `.tmp` file behind.
+### Reliability improvements
 
-### Upgrades
+- The existing database is backed up once before the 1.7 upgrade.
+- JSON reports are written atomically.
+- Repeated identical audit findings are no longer added unnecessarily.
+- Existing menu numbers and options remain unchanged.
 
-- The audit now prints its findings. Findings and the dashboard are sorted from Critical to Low.
-- New menu options: `[9]` view inventory and findings, `[10]` export findings to JSON. Exit is now `[0]` (`q` also works).
-- Network map cards show open ports from each device's latest scan.
-- A scan where no port answers now warns that the host may be offline or fully filtered, and records `no_response` in the report.
-- New CLI flags: `--map`, `--audit`, and `--version`.
-- CVE IDs are checked against the `CVE-YYYY-NNNN` format. Other reference IDs are still accepted.
-- Neighbor-table parsing is now its own function (`parse_neighbor_lines`) so it can be tested.
+---
 
-## Usage
+## Version history
 
-### Requirements
+### 1.7 — Feature expansion and reliability
 
+- Added six inventory and tracking modules.
+- Added port-change reporting.
+- Added one slower retry for undetermined ports.
+- Added MAC-address change warnings.
+- Added database backup before migration.
+- Added atomic JSON report writing.
+- Improved duplicate audit-finding handling.
+
+### 1.6 — Stability and concurrency
+
+- Added SQLite `busy_timeout=10000`.
+- Enabled SQLite WAL mode with fallback handling.
+- Bounded concurrent reverse-DNS operations.
+- Clarified `no_response` output to explain that checked common ports were undetermined.
+
+### 1.5 — Bug fixes
+
+- Replaced fixed temporary map filenames with unique temporary files.
+- Added microseconds to scan and findings report filenames.
+- Separated general IPv4 validation from the argparse adapter.
+- Improved vulnerability reference URL display.
+- Improved handling of empty neighbor discovery results.
+- Improved MAC-address matching in neighbor-table parsing.
+
+### 1.4 — Reliability improvements
+
+- Improved decoding of ARP and neighbor-table output.
+- Added fallback handling for empty ARP results.
+- Improved reverse-DNS exception handling.
+- Improved no-response reporting.
+- Used monotonic timing for scan duration.
+- Added malformed map-row handling.
+- Improved URL validation.
+- Added mutually exclusive command-line modes.
+- Improved startup error handling and temporary-file cleanup.
+- Sorted audit findings by severity.
+- Added network map and audit command-line options.
+- Added CVE ID format validation.
+- Separated neighbor-line parsing for testing.
+
+---
+
+## Requirements
+
+- Windows, Linux, or macOS with compatible Python support.
 - Python 3.13 or newer.
-- Standard library only.
-- No `pip install` required.
-- No AI APIs or cloud services required at runtime.
+- Standard Python installation.
+- Appropriate authorization for any network assessment.
 
-> **Compatibility Warning:** Older Python versions are not officially supported and may not work properly due to differences in standard-library behavior and language features, including `str.casefold`, `from __future__ import annotations`, `missing_ok=True`, and `TimeoutError` handling.
+No third-party Python packages are required.
 
-### Commands
+---
 
-Scan one authorized IPv4 target:
+## Installation
 
-```bash
-python Gat.py --ip 127.0.0.1
-```
-
-Read the OS neighbor cache, rebuild the network map, and exit:
+Download or clone the repository:
 
 ```bash
-python Gat.py --map
+git clone https://github.com/camerpp/gat.git
 ```
 
-Audit saved inventory against local vulnerability records, then exit:
+Open the project directory:
 
 ```bash
-python Gat.py --audit
+cd Gat
 ```
 
-Print the version:
-
-```bash
-python Gat.py --version
-```
-
-Start the interactive menu:
+Run GAT:
 
 ```bash
 python Gat.py
 ```
 
-## AI Disclosure & Disclaimer
-
-- **Human author role:** Concept, architecture, scope, menu/CLI design, safety rules, authorization gates, testing, and final review were designed and directed by the human author.
-- **AI assistance:** Code generation, refactoring, bug auditing, and optimization were assisted by AI models (OpenAI, Gemini, DeepSeek, and Claude).
-- **Human accountability:** Functionality is locally reviewed, tested, and run at the user's discretion. AI-assisted code is not treated as infallible. Results are informational leads for manual verification, not proof of vulnerability or exploitability.
-- **Offline by design:** GAT does not call AI APIs, cloud services, or external telemetry at runtime. It is a standalone Python standard-library script.
-- **Ethical scope:** Use only on systems and networks you own or are explicitly authorized to assess.
+**Filename note:** The script is named `Gat.py`. Keep the uppercase `G` when running it.
 
 ---
 
-**GREY AREA TEAM (GAT) 1.6**  
-Independent project. Defensive inventory and auditing.
+## Usage
 
+### Interactive menu
 
+```bash
+python Gat.py
+```
+
+### Command-line options
+
+| Command | Description |
+|---|---|
+| `python Gat.py` | Opens the interactive menu. |
+| `python Gat.py --ip 192.168.1.10` | Requests authorization confirmation before scanning one IPv4 target. |
+| `python Gat.py --map` | Performs passive neighbor-cache discovery and rebuilds the network map. |
+| `python Gat.py --audit` | Audits inventory against local vulnerability records. |
+| `python Gat.py --lifecycle` | Reviews software lifecycle records. |
+| `python Gat.py --duplicates` | Checks for duplicate or conflicting inventory records. |
+| `python Gat.py --export csv` | Exports inventory as CSV. |
+| `python Gat.py --export json` | Exports inventory as JSON. |
+| `python Gat.py --export html` | Exports inventory as HTML. |
+| `python Gat.py --timeline` | Displays device change history. |
+| `python Gat.py --version` | Displays the current version. |
+
+---
+
+## Interactive menu
+
+The GAT 1.7 menu contains:
+
+```text
+[1]  IP Scanner + automatic Network Map
+[2]  Network Map only (passive discovery)
+[3]  Add local vulnerability record
+[4]  Add software inventory entry
+[5]  Audit inventory against local vulnerability records
+[6]  Security Dashboard
+[7]  Scan History
+[8]  View local vulnerability records
+[9]  View inventory and findings
+[10] Export findings to JSON
+[11] GAT-ASSET
+[12] GAT-SOFTWARE
+[13] GAT-LIFECYCLE
+[14] GAT-DUPLICATE
+[15] GAT-EXPORT
+[16] GAT-TIMELINE
+[0]  Exit
+```
+
+---
+
+## Inventory and auditing
+
+GAT maintains local records for devices, software, vulnerabilities, and audit findings.
+
+Inventory correlation uses exact product/version matches. Vulnerability records are maintained locally, so the quality and completeness of the results depend on the records entered by the user.
+
+GAT does not automatically establish that a device or software installation is vulnerable simply because a port is open.
+
+**Important:** A port not listed as open is not confirmed vulnerable or secure.
+
+### GAT-DUPLICATE
+
+Identifies duplicate or conflicting inventory records. It reports potential issues for review and does not automatically delete records.
+
+### GAT-LIFECYCLE
+
+Tracks software lifecycle information using locally maintained records, including latest-version information and end-of-life dates.
+
+### GAT-TIMELINE
+
+Displays recorded device changes. Historical tracking begins with version 1.7; older changes are not retroactively reconstructed.
+
+---
+
+## Export formats
+
+GAT-EXPORT supports:
+
+- CSV
+- JSON
+- HTML
+
+CSV output includes protection against spreadsheet formula execution. Export files are written to the reports directory.
+
+---
+
+## Safety and intended use
+
+GAT is intended for defensive inventory and auditing.
+
+- Only assess systems and networks you own or have explicit permission to assess.
+- Do not interpret an undetermined port as proof of security or vulnerability.
+- Verify local vulnerability records before acting on findings.
+- Review duplicate and lifecycle results manually.
+- GAT is an inventory and auditing tool, not a guarantee of security.
+
+---
+
+## AI assistance and development
+
+GAT is an independently developed project.
+
+The human developer directed the project's concept, architecture, scope, menu and command-line design, safety boundaries, testing, and final review.
+
+AI tools, including OpenAI, Gemini, DeepSeek, and Claude, assisted with code generation, refactoring, debugging, optimization, and code review.
+
+AI-generated suggestions are not assumed to be correct. Code and findings require human review and testing.
+
+GAT does not use AI APIs, cloud services, or external AI telemetry at runtime.
+
+---
+
+## Project
+
+**GREY AREA TEAM (GAT)**
+
+GitHub: https://github.com/camerpp/gat
+
+**GAT 1.7 — Defensive inventory. Local records. Human review.**
