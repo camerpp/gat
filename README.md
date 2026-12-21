@@ -1,4 +1,4 @@
-# GREY AREA TEAM (GAT) 1.6
+# GREY AREA TEAM (GAT) 1.7
 
 **Single-file defensive network inventory and auditing toolkit.** Standard library only, offline by design.
 
